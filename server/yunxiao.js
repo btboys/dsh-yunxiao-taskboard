@@ -21,6 +21,17 @@ export async function listOrganizations(config = {}, { fetch, env } = {}) {
   return result
 }
 
+// 附件按扩展名归类：图片、视频走站内预览，其余按文件下载
+const IMAGE_EXT = /\.(png|jpe?g|gif|webp|bmp|svg|avif|heic|heif)$/i
+const VIDEO_EXT = /\.(mp4|webm|mov|m4v|ogv|avi|mkv)$/i
+
+export function mediaKind(name) {
+  const text = String(name ?? '').trim()
+  if (IMAGE_EXT.test(text)) return 'image'
+  if (VIDEO_EXT.test(text)) return 'video'
+  return 'file'
+}
+
 export function createClient(config, { fetch, env } = {}) {
   const connection = resolveConnection(config, env)
   async function request(url, { method = 'GET', body } = {}) {
@@ -246,9 +257,11 @@ export function createClient(config, { fetch, env } = {}) {
         for (const file of Array.isArray(json) ? json : []) {
           const fileId = file.fileIdentifier ?? file.id
           if (!fileId) continue
+          const name = file.name ?? file.fileName ?? fileId
           detail.attachments.push({
             id: fileId,
-            name: file.name ?? file.fileName ?? fileId,
+            name,
+            kind: mediaKind(name),
             size: file.size ?? file.fileSize ?? null,
             creator: file.creator?.name ?? '',
             createdAt: file.gmtCreate ?? null,
@@ -257,6 +270,23 @@ export function createClient(config, { fetch, env } = {}) {
         }
       } catch {}
       return detail
+    },
+    // 附件下载：只接受工作项 id + 附件 id，URL 由云效接口换取，不接受外部传入地址
+    file: async ({ id, fileId } = {}) => {
+      if (!fileId) throw new Error('缺少附件 id')
+      const wid = await resolveId(id)
+      let url = null
+      try {
+        url = (await request(`${connection.workitem(wid)}/files/${encodeURIComponent(fileId)}`)).json.url ?? null
+      } catch {}
+      if (!url) throw new Error('附件地址不可用，可能已被删除或没有下载权限')
+      const response = await fetch(url)
+      if (!response.ok) throw new Error(`附件下载失败 (HTTP ${response.status})`)
+      return {
+        body: response.body,
+        contentType: response.headers.get('content-type') || 'application/octet-stream',
+        size: Number(response.headers.get('content-length') || 0) || null,
+      }
     },
     // 改动留档：评论正文是主体，推送的提交补在正文并关联到需求的代码提交记录
     comment: async ({ id, content, commits, projectId }) => {

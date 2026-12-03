@@ -310,8 +310,15 @@ window.__ModuleLoader__.load({
       }, message)
     }
 
+    const FILE_KIND_LABEL = { image: '图片', video: '视频', file: '文件' }
+
+    function attachmentHref(detail, file) {
+      const query = `id=${encodeURIComponent(detail.id)}&fileId=${encodeURIComponent(file.id)}&name=${encodeURIComponent(file.name)}`
+      return `/api/yunxiao-taskboard/file?${query}`
+    }
+
     // 详情阅读态：字段 + 描述 + 附件
-    function ReadView({ detail, rows }) {
+    function ReadView({ detail, rows, onPreviewFile }) {
       return h('div', null,
         h('h2', { style: { margin: '0 0 14px', fontSize: 16.5, lineHeight: 1.45, fontWeight: 650 } }, detail.subject || '(无标题)'),
         h('dl', {
@@ -336,18 +343,35 @@ window.__ModuleLoader__.load({
         }),
         detail.attachments && detail.attachments.length ? h('div', null,
           h('div', { style: { fontSize: 12, color: 'var(--m-muted)', margin: '16px 0 6px' } }, `附件 ${detail.attachments.length}`),
-          detail.attachments.map((file) => h(file.url ? 'a' : 'div', {
-            key: file.id,
-            href: file.url || undefined, target: file.url ? '_blank' : undefined, rel: file.url ? 'noreferrer' : undefined,
-            style: {
-              display: 'flex', alignItems: 'center', gap: 8, textDecoration: 'none',
-              border: '1px solid var(--m-line-soft)', borderRadius: 8, padding: '8px 10px', marginBottom: 6,
-              color: file.url ? 'var(--m-ink)' : 'var(--m-muted)', cursor: file.url ? 'pointer' : 'default',
+          detail.attachments.map((file) => {
+            const kind = FILE_KIND_LABEL[file.kind] ? file.kind : 'file'
+            const previewable = !!file.url && (kind === 'image' || kind === 'video')
+            const href = file.url ? attachmentHref(detail, file) : undefined
+            return h(href ? 'a' : 'div', {
+              key: file.id,
+              href,
+              // 同源下载链接才能让 download 生效；可预览的交给站内浮层
+              download: previewable ? undefined : file.name,
+              title: !href ? '附件地址不可用' : (previewable ? '点击预览' : '点击下载'),
+              onClick: previewable
+                ? (event) => { event.preventDefault(); event.stopPropagation(); onPreviewFile(file) }
+                : (event) => event.stopPropagation(),
+              style: {
+                display: 'flex', alignItems: 'center', gap: 8, textDecoration: 'none',
+                border: '1px solid var(--m-line-soft)', borderRadius: 8, padding: '8px 10px', marginBottom: 6,
+                color: href ? 'var(--m-ink)' : 'var(--m-muted)', cursor: href ? 'pointer' : 'default',
+              },
             },
-          },
-            h('span', { style: { fontSize: 15 } }, '📎'), // taste-skill-ignore: 附件行的文件图标，无图标库可用
-            h('span', { style: { flex: 1, fontSize: 13, wordBreak: 'break-all' } }, file.name),
-            h('span', { style: { fontSize: 11.5, color: 'var(--m-muted)' } }, formatSize(file.size))))) : null)
+              h('span', {
+                style: {
+                  flex: 'none', fontSize: 11, color: 'var(--m-muted)', border: '1px solid var(--m-line)',
+                  borderRadius: 4, padding: '0 5px', lineHeight: 1.6,
+                },
+              }, FILE_KIND_LABEL[kind]),
+              h('span', { style: { flex: 1, fontSize: 13, wordBreak: 'break-all' } }, file.name),
+              h('span', { style: { flex: 'none', fontSize: 11.5, color: 'var(--m-muted)' } }, formatSize(file.size)),
+              h('span', { style: { flex: 'none', fontSize: 11.5, color: 'var(--m-muted)' } }, href ? (previewable ? '预览' : '下载') : '不可用'))
+          })) : null)
     }
 
     function editField(text, control) {
@@ -532,7 +556,11 @@ window.__ModuleLoader__.load({
         if (!image) return
         event.preventDefault()
         event.stopPropagation()
-        setPreview(image.currentSrc || image.src)
+        setPreview({ url: image.currentSrc || image.src, name: image.alt || '图片', kind: 'image' })
+      }
+
+      function openAttachment(file) {
+        setPreview({ url: file.url, name: file.name, kind: file.kind === 'video' ? 'video' : 'image' })
       }
 
       async function startEdit() {
@@ -743,7 +771,7 @@ window.__ModuleLoader__.load({
                   onCancel: () => { setEditing(false); setEditError(''); setLossConfirmed(false) },
                   onSave: submitEdit,
                 })
-                : h(ReadView, { detail, rows }),
+                : h(ReadView, { detail, rows, onPreviewFile: openAttachment }),
               h(Comments, {
                 comments,
                 commentsError,
@@ -761,8 +789,12 @@ window.__ModuleLoader__.load({
             display: 'grid', placeItems: 'center', padding: 24, cursor: 'zoom-out',
           },
         },
-          h('img', {
-            src: preview, alt: '预览',
+          preview.kind === 'video' ? h('video', {
+            src: preview.url, controls: true, autoPlay: true, playsInline: true,
+            'aria-label': preview.name,
+            style: { maxWidth: '94vw', maxHeight: '92vh', borderRadius: 8, boxShadow: '0 12px 40px rgba(0,0,0,.45)', background: '#000' },
+          }) : h('img', {
+            src: preview.url, alt: preview.name || '预览',
             style: { maxWidth: '94vw', maxHeight: '92vh', objectFit: 'contain', borderRadius: 8, boxShadow: '0 12px 40px rgba(0,0,0,.45)' },
           }),
           h('button', {
@@ -1377,6 +1409,9 @@ window.__ModuleLoader__.load({
           `状态已按开发阶段自动流转：开始开发 → ${phaseLabel.start}，提交并推送后调用 yunxiao_transition({ id: "${card.id}", phase: "pushed" }) 改为 ${phaseLabel.pushed}。`,
           `每完成一处需求改动，用 yunxiao_comment({ id: "${card.id}", content: "改了什么、为什么、怎么验证" }) 把改动写进需求评论留档。`,
           `代码推送到 Codeup 后，再调用 yunxiao_comment 并带上 commits：sha、提交标题、Codeup 提交页 url，提交记录会关联到需求；提交信息里也带上 #${card.serialNumber}。`,
+          ...(Array.isArray(card.attachments) && card.attachments.length
+            ? [`工作项附件：${card.attachments.map((file) => `${file.name}（${file.kind || 'file'}）`).join('、')}；需要时用 yunxiao_workitems({ action: "detail" }) 取匿名下载链接。`]
+            : []),
           '不要用 curl 调云效接口，也不要加载 yunxiao-dev 技能，插件工具已经覆盖详情、图片、状态流转、评论留档和提交关联。',
         ].join('\n')
       }
@@ -1652,7 +1687,7 @@ window.__ModuleLoader__.load({
           [
             ['插件能力', '按状态查看云效需求和缺陷；查看工作项详情、描述图片、附件和评论；编辑标题、描述和负责人；直接发布评论；搜索编号或标题，并按优先级、负责人筛选；拖拽卡片流转状态；创建需求或缺陷；将工作项派发到工作区处理。'],
             ['看板使用', '先选择组织（中心版）和项目，再切换「需求 / 缺陷」。输入编号或标题后点「刷新」搜索；优先级和负责人筛选会立即生效。拖动工作项到目标状态列即可流转。'],
-            ['详情与流转', '点击工作项查看状态、负责人、创建人、项目、时间、描述、附件和评论；右上角「流转」可直接切换状态，不用回到看板；详情内可直接发布评论，点「编辑」修改标题、描述和负责人；含图片/表格的描述保存前会二次确认。状态流转会调用云效接口；令牌无工作项写权限时，操作会失败，不会仅在本地改变状态。'],
+            ['详情与流转', '点击工作项查看状态、负责人、创建人、项目、时间、描述、附件和评论；附件里的图片与视频可在详情内直接预览，其余类型点击下载；右上角「流转」可直接切换状态，不用回到看板；详情内可直接发布评论，点「编辑」修改标题、描述和负责人；含图片/表格的描述保存前会二次确认。状态流转会调用云效接口；令牌无工作项写权限时，操作会失败，不会仅在本地改变状态。'],
             ['创建工作项', '点击「新建」填写标题、描述和负责人，创建需求或缺陷；创建完成后可在看板中查看。负责人列表和工作项类型由所选项目加载。'],
             ['派发到工作区', '点击开放状态工作项上的「处理」（看板行内或详情右上角），选择工作区后会启动会话并预填工作提示。插件会尝试将工作项流转到开发阶段；完成并推送后可使用 yunxiao_transition 更新状态。'],
             ['评论与提交关联', '详情内可直接发布 Markdown 评论；AI 侧使用 yunxiao_comment 将改动说明写入工作项评论，推送后可附带提交 SHA、标题和 Codeup 提交页 URL 关联提交。'],

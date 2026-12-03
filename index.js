@@ -1,4 +1,5 @@
 import { createRequire } from 'node:module'
+import { Readable } from 'node:stream'
 import { realpathSync, readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, dirname } from 'node:path'
@@ -239,12 +240,41 @@ export function apply(ctx, config) {
     projectMembers: ({ spaceId, orgId } = {}) => client(orgId).projectMembers(spaceId),
     workitemTypes: ({ spaceId, category, orgId } = {}) => client(orgId).workitemTypes(spaceId, category),
     createWorkitem: (input) => client(input?.orgId).createWorkitem(input),
+    file: (input) => client(input?.orgId).file(input),
   }
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix',
     path: '/api/yunxiao-taskboard',
     async handler(req, res) {
+      // 附件下载走 GET：服务端换出 OSS 直链后加上 attachment 头再流式转发
+      if (req.method === 'GET') {
+        const url = new URL(req.url || '/', 'http://localhost')
+        if (!url.pathname.endsWith('/file')) {
+          send(res, { ok: false, error: '只支持 POST' })
+          return
+        }
+        try {
+          const file = await methods.file({
+            id: url.searchParams.get('id'),
+            fileId: url.searchParams.get('fileId'),
+            orgId: url.searchParams.get('orgId') || undefined,
+          })
+          const name = url.searchParams.get('name') || 'attachment'
+          res.writeHead(200, {
+            'content-type': file.contentType,
+            'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(name)}`,
+            'cache-control': 'private, max-age=60',
+            ...(file.size ? { 'content-length': String(file.size) } : {}),
+          })
+          Readable.fromWeb(file.body)
+            .on('error', () => res.destroy())
+            .pipe(res)
+        } catch (error) {
+          send(res, { ok: false, error: error?.message || '附件下载失败' })
+        }
+        return
+      }
       if (req.method !== 'POST') {
         send(res, { ok: false, error: '只支持 POST' })
         return
@@ -266,7 +296,7 @@ export function apply(ctx, config) {
 
   ctx.tools.register(defineTool({
     name: 'yunxiao_workitems',
-    description: 'Read Yunxiao projects, work items, or status lists. This is the native Yunxiao tool: prefer it over curl or the yunxiao-dev skill. action=detail reads one work item (description HTML, images, attachments) by id/serial; action=search lists board columns. Call transitions before changing a status. Do not guess status names. For `action=project_members`, list selectable project members. For `action=workitem_types`, list enabled types for the project/category. For `action=create`, require explicit `workitemTypeId` from the user and `assignedTo`; query types and members first rather than guessing.',
+    description: 'Read Yunxiao projects, work items, or status lists. This is the native Yunxiao tool: prefer it over curl or the yunxiao-dev skill. action=detail reads one work item (description HTML, images, attachments) by id/serial; its attachments carry name, kind (image|video|file), size and an anonymous url you can open or pass to the user; action=search lists board columns. Call transitions before changing a status. Do not guess status names. For `action=project_members`, list selectable project members. For `action=workitem_types`, list enabled types for the project/category. For `action=create`, require explicit `workitemTypeId` from the user and `assignedTo`; query types and members first rather than guessing.',
     parameters: {
       action: { type: 'string', required: true, enum: ['projects', 'search', 'detail', 'transitions', 'project_members', 'workitem_types', 'create'] },
       spaceId: { type: 'string' },

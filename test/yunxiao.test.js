@@ -150,7 +150,7 @@ test('status name match refuses zero or many', () => {
   assert.throws(() => matchStatus([...statuses, { id: '3', name: '开发中' }], '开发中'), /候选/)
 })
 
-import { createClient, listOrganizations } from '../server/yunxiao.js'
+import { createClient, listOrganizations, mediaKind } from '../server/yunxiao.js'
 
 function fakeFetch(routes) {
   const calls = []
@@ -289,6 +289,34 @@ test('detail carries the rich html and maps attachments to oss urls', async () =
   assert.match(detail.descriptionHtml, /<img src="https:\/\/oss\.example\/shot\.png">/)
   assert.equal(detail.description, '甲')
   assert.deepEqual(detail.attachments.map((f) => [f.id, f.name, f.size, f.url]), [['abc123', '截图.png', 2048, 'https://oss.example/shot.png']])
+  assert.equal(detail.attachments[0].kind, 'image')
+})
+
+test('attachment kind decides preview vs download', () => {
+  assert.equal(mediaKind('截图.PNG'), 'image')
+  assert.equal(mediaKind('录屏.mp4'), 'video')
+  assert.equal(mediaKind('需求说明.docx'), 'file')
+  assert.equal(mediaKind('没有扩展名'), 'file')
+  assert.equal(mediaKind(null), 'file')
+})
+
+test('attachment download resolves the oss url on the host side', async () => {
+  const { fetch, calls } = fakeFetch([
+    { match: '/files/f1', json: { url: 'https://oss.example/a.pdf' }, headers: { 'x-total': '1' } },
+    { match: 'https://oss.example/a.pdf', json: {}, headers: { 'content-type': 'application/pdf', 'content-length': '12' } },
+  ])
+  const client = createClient({ token: 't', organizationId: 'o' }, { fetch, env: {} })
+  const file = await client.file({ id: 'wid', fileId: 'f1' })
+  assert.equal(file.contentType, 'application/pdf')
+  assert.equal(file.size, 12)
+  assert.ok(file.body)
+  // 只请求云效换链接口，不把外部地址透传给下载逻辑
+  assert.ok(calls.some((call) => call.url.includes('/workitems/wid/files/f1')))
+})
+
+test('attachment download refuses a missing file id', async () => {
+  const client = createClient({ token: 't', organizationId: 'o' }, { fetch: async () => { throw new Error('should not fetch') }, env: {} })
+  await assert.rejects(() => client.file({ id: 'wid' }), /缺少附件 id/)
 })
 
 test('detail swaps embedded images for anonymous oss urls', async () => {
