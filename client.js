@@ -16,6 +16,8 @@ window.__ModuleLoader__.load({
     const PRIORITIES = [{ id: 'urgent', label: '紧急' }, { id: 'high', label: '高' }, { id: 'medium', label: '中' }, { id: 'low', label: '低' }]
     // 只有还没进入流程的状态才给「处理」入口
     const OPEN_STATUSES = new Set(['待处理', '待确认', '再次打开'])
+    // 列宽下限：再窄卡片标题就会一字一行，宁可横向滚动
+    const COLUMN_MIN_WIDTH = 192
     const PHASE_LABEL = { Req: { start: '开发中', pushed: '测试中' }, Bug: { start: '处理中', pushed: '已修复' } }
 
     function Icon() {
@@ -95,7 +97,7 @@ window.__ModuleLoader__.load({
         title: versionTitle(info, state),
         style: {
           display: 'inline-flex', alignItems: 'center', gap: 6, flex: 'none',
-          fontSize: 11.5, color: failed ? '#a3342b' : '#a89c88', whiteSpace: 'nowrap',
+          fontSize: 11.5, color: failed ? 'var(--m-err)' : 'var(--m-muted)', whiteSpace: 'nowrap',
         },
       },
         h('span', null, versionLabel(info, state)),
@@ -105,37 +107,20 @@ window.__ModuleLoader__.load({
           title: `升级到 v${info.latest}`,
           style: {
             border: 0, borderRadius: 999, padding: '2px 10px', fontSize: 11.5,
-            background: '#3f382e', color: '#fff', cursor: upgrading ? 'default' : 'pointer',
+            background: 'var(--m-primary)', color: 'var(--m-primary-ink)', cursor: upgrading ? 'default' : 'pointer',
             opacity: upgrading ? 0.65 : 1,
           },
         }, upgrading ? '升级中…' : '升级') : null)
     }
 
+    // 台账行：没有卡片容器，靠一根横线分隔；hover（或触屏常显）时才露出流转/处理
     function Card({ card, statuses, error, workspaces, canProcess, pickerOpen, dragging, onLoadStatuses, onToggleWorkspaces, onProcess, onMove, onOpen, onDragStart, onDragEnd }) {
       const [hover, setHover] = useState(false)
-      // 操作按钮平时隐藏、Hover 显现；展开下拉时强制可见，避免无处可点
-      const showActions = hover || statuses || pickerOpen
-      const actionStyle = {
-        cursor: 'pointer', border: 0, background: 'transparent', padding: '1px 2px',
-        fontSize: 11.5, color: hover ? '#5c5346' : '#8a8172', borderRadius: 4,
-        opacity: showActions ? 1 : 0, transition: 'opacity .12s ease, color .12s ease',
-      }
+      const showActions = hover || !!statuses || pickerOpen
       return h('article', {
+        className: 'yx-row',
         draggable: true,
-        style: {
-          background: '#fff',
-          // 不能用 border 简写 + borderLeft：hover 重设简写会把左边框复位掉（React 只重设变化的值）
-          borderTop: `1px solid ${hover ? '#d8cfbd' : '#e9e4da'}`,
-          borderRight: `1px solid ${hover ? '#d8cfbd' : '#e9e4da'}`,
-          borderBottom: `1px solid ${hover ? '#d8cfbd' : '#e9e4da'}`,
-          borderLeft: `3px solid ${card.statusColor || '#c8c2b6'}`,
-          borderRadius: 8,
-          padding: '8px 8px',
-          marginBottom: 8,
-          cursor: 'grab',
-          opacity: dragging ? 0.45 : 1,
-          transition: 'border-color .12s ease, opacity .12s ease',
-        },
+        style: { opacity: dragging ? 0.45 : 1, cursor: 'grab' },
         onMouseEnter: () => setHover(true),
         onMouseLeave: () => setHover(false),
         onClick: () => onOpen(card),
@@ -144,64 +129,44 @@ window.__ModuleLoader__.load({
           event.dataTransfer.setData('text/plain', card.id)
           onDragStart(card)
         },
-        onDragEnd: onDragEnd,
+        onDragEnd,
       },
-        h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 4, marginBottom: 4 } },
-          h('span', { style: { font: '500 10px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace', color: '#948b7c', whiteSpace: 'nowrap', flex: 'none' } }, card.serialNumber), // taste-skill-ignore: 工作项编号用等宽字体，扫视对齐（app-screens ID 规范）
-          h('span', { style: { position: 'relative', flex: '1 1 auto', minWidth: 0, textAlign: 'right' } },
-            h('span', { style: { display: 'block', fontSize: 11, lineHeight: 1.4, color: '#a89c88', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', fontVariantNumeric: 'tabular-nums', opacity: showActions ? 0 : 1, transition: 'opacity .12s ease' } }, formatTime(card.updatedAt, true)),
-            h('span', {
-              style: {
-                position: 'absolute', right: 0, top: 0, display: 'inline-flex', gap: 2,
-                opacity: showActions ? 1 : 0, transition: 'opacity .12s ease',
-                pointerEvents: showActions ? 'auto' : 'none',
-              },
-            },
-              h('button', {
-                type: 'button',
-                onClick: (event) => { event.stopPropagation(); onLoadStatuses(card) },
-                style: actionStyle,
-              }, statuses ? '收起' : '流转'),
-              canProcess ? h('button', {
-                type: 'button',
-                onClick: (event) => { event.stopPropagation(); onToggleWorkspaces(card) },
-                style: actionStyle,
-              }, pickerOpen ? '取消' : '处理') : null))),
-        h('div', {
-          style: {
-            fontSize: 13, lineHeight: 1.45, fontWeight: 600, color: '#1f1c18', wordBreak: 'break-word',
-            display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden',
-          },
-        }, card.subject || '(无标题)'),
-        h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginTop: 6 } },
-          h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 11.5, color: '#8a8172', minWidth: 0, overflow: 'hidden', whiteSpace: 'nowrap', textOverflow: 'ellipsis' } },
-            h('span', {
-              style: { width: 16, height: 16, flex: 'none', borderRadius: '50%', background: '#f0ece3', display: 'inline-grid', placeItems: 'center', fontSize: 9.5, color: '#948b7c' },
-            }, (card.assignee || '?').slice(0, 1)),
+        h('div', { className: 'yx-r1' },
+          h('span', { className: 'yx-serial' }, card.serialNumber), // taste-skill-ignore: 工作项编号用等宽字体，扫视对齐（app-screens ID 规范）
+          h('span', { className: 'yx-time' }, formatTime(card.updatedAt, true))),
+        h('div', { className: 'yx-title' }, card.subject || '(无标题)'),
+        h('div', { className: 'yx-meta' },
+          h('span', { className: 'yx-who' },
+            h('span', { className: 'yx-ava', 'aria-hidden': true }, (card.assignee || '?').slice(0, 1)),
             card.assignee || '未分配'),
-          h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 4, flex: 'none' } },
-            card.priority ? h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11, color: '#8a8172' } },
-              h('span', { style: { width: 6, height: 6, borderRadius: '50%', background: PRIORITY_COLORS[card.priority] || '#b0a894' } }),
-              card.priority) : null)),
+          card.priority ? h('span', { className: 'yx-prio' },
+            h('span', { className: 'yx-pd', style: { background: PRIORITY_COLORS[card.priority] || '#b0a894' } }),
+            card.priority) : null,
+          h('span', { className: 'yx-acts', style: { opacity: showActions ? 1 : undefined, pointerEvents: showActions ? 'auto' : undefined } },
+            h('button', {
+              type: 'button', className: 'yx-act',
+              onClick: (event) => { event.stopPropagation(); onLoadStatuses(card) },
+            }, statuses ? '收起' : '流转'),
+            canProcess ? h('button', {
+              type: 'button', className: 'yx-act',
+              onClick: (event) => { event.stopPropagation(); onToggleWorkspaces(card) },
+            }, pickerOpen ? '取消' : '处理') : null)),
         pickerOpen ? h('select', {
-          value: '',
-          autoFocus: true,
+          className: 'yx-inline-select', value: '', autoFocus: true,
           onClick: (event) => event.stopPropagation(),
           onChange: (event) => event.target.value && onProcess(card, event.target.value),
-          style: { marginTop: 6, width: '100%', border: '1px solid #e6e2d9', borderRadius: 6, padding: '5px 8px', fontSize: 12, background: '#fff' },
         },
           h('option', { value: '' }, workspaces.length ? '选择工作区' : '没有可用的工作区'),
           workspaces.map((workspace) => h('option', { key: workspace.workspaceId, value: workspace.workspaceId },
             `${workspace.title} · ${workspace.path.split('/').slice(-1)[0]}`))) : null,
         statuses ? h('select', {
-          value: '',
+          className: 'yx-inline-select', value: '',
           onClick: (event) => event.stopPropagation(),
           onChange: (event) => event.target.value && onMove(card, event.target.value),
-          style: { marginTop: 6, width: '100%', border: '1px solid #e6e2d9', borderRadius: 6, padding: '5px 8px', fontSize: 12, background: '#fff' },
         },
           h('option', { value: '' }, '选择目标状态'),
           statuses.map((status) => h('option', { key: status.id, value: status.id }, status.name))) : null,
-        error ? h('div', { style: { marginTop: 6, fontSize: 11.5, color: '#a3342b', background: '#fdf1ef', borderRadius: 6, padding: '4px 8px' } }, error) : null)
+        error ? h('div', { className: 'yx-error' }, error) : null)
     }
 
     // 云效描述是富文本（含内联图片）。只保留排版标签，去掉脚本类节点和事件属性。
@@ -256,7 +221,7 @@ window.__ModuleLoader__.load({
             child.style.cursor = 'zoom-in'
           }
           if (['TD', 'TH'].includes(child.tagName)) {
-            child.style.border = child.style.border || '1px solid #eae5da'
+            child.style.border = child.style.border || '1px solid var(--m-line)'
             child.style.padding = child.style.padding || '4px 8px'
           }
           clean(child)
@@ -340,8 +305,8 @@ window.__ModuleLoader__.load({
       return h('div', {
         role: warning ? 'status' : 'alert',
         style: warning
-          ? { color: '#8a5a1f', background: '#fdf6e6', border: '1px solid #f3e2bd', borderRadius: 8, padding: '8px 10px', fontSize: 13 }
-          : { color: '#a3342b', background: '#fdf1ef', borderRadius: 8, padding: '8px 10px', fontSize: 13 },
+          ? { color: 'var(--m-warn)', background: 'var(--m-warn-bg)', border: '1px solid var(--m-warn-line)', borderRadius: 8, padding: '8px 10px', fontSize: 13 }
+          : { color: 'var(--m-err)', background: 'var(--m-err-bg)', borderRadius: 8, padding: '8px 10px', fontSize: 13 },
       }, message)
     }
 
@@ -353,14 +318,14 @@ window.__ModuleLoader__.load({
           style: { display: 'grid', gridTemplateColumns: 'auto 1fr', gap: '7px 14px', margin: '0 0 16px', fontSize: 13 },
         },
           rows.flatMap(([label, value]) => [
-            h('dt', { key: `k-${label}`, style: { color: '#a1937c' } }, label),
-            h('dd', { key: `v-${label}`, style: { margin: 0, color: '#3f382e' } }, value),
+            h('dt', { key: `k-${label}`, style: { color: 'var(--m-muted)' } }, label),
+            h('dd', { key: `v-${label}`, style: { margin: 0, color: 'var(--m-ink)' } }, value),
           ])),
-        h('div', { style: { fontSize: 12, color: '#a1937c', marginBottom: 6 } }, '描述'),
+        h('div', { style: { fontSize: 12, color: 'var(--m-muted)', marginBottom: 6 } }, '描述'),
         h('div', {
           style: {
-            wordBreak: 'break-word', fontSize: 13.5, color: '#3f382e', lineHeight: 1.65,
-            background: '#faf8f3', border: '1px solid #f0ece3', borderRadius: 8, padding: '10px 12px',
+            wordBreak: 'break-word', fontSize: 13.5, color: 'var(--m-ink)', lineHeight: 1.65,
+            background: 'var(--m-soft)', border: '1px solid var(--m-line-soft)', borderRadius: 8, padding: '10px 12px',
             overflowX: 'auto',
           },
           dangerouslySetInnerHTML: {
@@ -370,24 +335,24 @@ window.__ModuleLoader__.load({
           },
         }),
         detail.attachments && detail.attachments.length ? h('div', null,
-          h('div', { style: { fontSize: 12, color: '#a1937c', margin: '16px 0 6px' } }, `附件 ${detail.attachments.length}`),
+          h('div', { style: { fontSize: 12, color: 'var(--m-muted)', margin: '16px 0 6px' } }, `附件 ${detail.attachments.length}`),
           detail.attachments.map((file) => h(file.url ? 'a' : 'div', {
             key: file.id,
             href: file.url || undefined, target: file.url ? '_blank' : undefined, rel: file.url ? 'noreferrer' : undefined,
             style: {
               display: 'flex', alignItems: 'center', gap: 8, textDecoration: 'none',
-              border: '1px solid #f0ece3', borderRadius: 8, padding: '8px 10px', marginBottom: 6,
-              color: file.url ? '#3f382e' : '#a1937c', cursor: file.url ? 'pointer' : 'default',
+              border: '1px solid var(--m-line-soft)', borderRadius: 8, padding: '8px 10px', marginBottom: 6,
+              color: file.url ? 'var(--m-ink)' : 'var(--m-muted)', cursor: file.url ? 'pointer' : 'default',
             },
           },
             h('span', { style: { fontSize: 15 } }, '📎'), // taste-skill-ignore: 附件行的文件图标，无图标库可用
             h('span', { style: { flex: 1, fontSize: 13, wordBreak: 'break-all' } }, file.name),
-            h('span', { style: { fontSize: 11.5, color: '#a1937c' } }, formatSize(file.size))))) : null)
+            h('span', { style: { fontSize: 11.5, color: 'var(--m-muted)' } }, formatSize(file.size))))) : null)
     }
 
     function editField(text, control) {
       return h('label', { style: { display: 'block', marginBottom: 12 } },
-        h('span', { style: { display: 'block', fontSize: 12, color: '#a1937c', marginBottom: 4 } }, text),
+        h('span', { style: { display: 'block', fontSize: 12, color: 'var(--m-muted)', marginBottom: 4 } }, text),
         control)
     }
 
@@ -411,7 +376,7 @@ window.__ModuleLoader__.load({
           onChange: (event) => onChange({ description: event.target.value }),
           style: { ...fieldStyle, width: '100%', boxSizing: 'border-box', resize: 'vertical', font: 'inherit', lineHeight: 1.6 },
         })),
-        h('div', { style: { fontSize: 11.5, color: '#b3a893', marginTop: -6, marginBottom: 12 } }, '描述以 Markdown 重新排版保存；只在改动描述时生效，未改动则保留云效原富文本内容。'),
+        h('div', { style: { fontSize: 11.5, color: 'var(--m-muted)', marginTop: -6, marginBottom: 12 } }, '描述以 Markdown 重新排版保存；只在改动描述时生效，未改动则保留云效原富文本内容。'),
         lossConfirmed ? h(Alert, {
           tone: 'warning',
           message: '原描述包含图片或表格，保存后会按 Markdown 重新排版并丢失这些内容。确认请点「仍然保存」。',
@@ -420,36 +385,36 @@ window.__ModuleLoader__.load({
         h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 12 } },
           h('button', {
             type: 'button', onClick: onCancel,
-            style: { border: '1px solid #e6e2d9', background: '#fff', color: '#5c5346', borderRadius: 8, padding: '7px 16px', cursor: 'pointer', fontSize: 13 },
+            style: { border: '1px solid var(--m-line)', background: 'var(--m-bg)', color: 'var(--m-ink2)', borderRadius: 8, padding: '7px 16px', cursor: 'pointer', fontSize: 13 },
           }, '取消'),
           h('button', {
             type: 'button', onClick: onSave, disabled: saving,
-            style: { border: 0, background: '#3f382e', color: '#fff', borderRadius: 8, padding: '7px 18px', cursor: saving ? 'default' : 'pointer', fontSize: 13, opacity: saving ? 0.7 : 1 },
+            style: { border: 0, background: 'var(--m-primary)', color: 'var(--m-primary-ink)', borderRadius: 8, padding: '7px 18px', cursor: saving ? 'default' : 'pointer', fontSize: 13, opacity: saving ? 0.7 : 1 },
           }, saving ? '保存中…' : lossConfirmed ? '仍然保存' : '保存')))
     }
 
     // 评论展示与发布
     function Comments({ comments, commentsError, commentError, draft, posting, onDraftChange, onSubmit }) {
       return h('section', {
-        style: { marginTop: 20, borderTop: '1px solid #f0ece3', paddingTop: 14 },
+        style: { marginTop: 20, borderTop: '1px solid var(--m-line-soft)', paddingTop: 14 },
       },
-        h('div', { style: { fontSize: 12, color: '#a1937c', marginBottom: 8 } }, comments ? `评论 ${comments.length}` : '评论'),
+        h('div', { style: { fontSize: 12, color: 'var(--m-muted)', marginBottom: 8 } }, comments ? `评论 ${comments.length}` : '评论'),
         commentsError ? h(Alert, { message: commentsError.message || String(commentsError) }) : null,
-        comments === null && !commentsError ? h('div', { style: { color: '#a89c88', fontSize: 13 } }, '评论加载中…') : null,
+        comments === null && !commentsError ? h('div', { style: { color: 'var(--m-muted)', fontSize: 13 } }, '评论加载中…') : null,
         comments && comments.length ? comments.map((comment) => h('article', {
           key: comment.id,
-          style: { border: '1px solid #f0ece3', borderRadius: 8, padding: '8px 10px', marginBottom: 8 },
+          style: { border: '1px solid var(--m-line-soft)', borderRadius: 8, padding: '8px 10px', marginBottom: 8 },
         },
-          h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6, fontSize: 12, color: '#a1937c' } },
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6, fontSize: 12, color: 'var(--m-muted)' } },
             h('span', {
-              style: { width: 18, height: 18, flex: 'none', borderRadius: '50%', background: '#f0ece3', display: 'inline-grid', placeItems: 'center', fontSize: 10, color: '#948b7c' },
+              style: { width: 18, height: 18, flex: 'none', borderRadius: '50%', background: 'var(--m-soft)', display: 'inline-grid', placeItems: 'center', fontSize: 10, color: 'var(--m-muted)' },
             }, (comment.user || '?').slice(0, 1)),
-            h('span', { style: { color: '#5c5346', fontWeight: 600 } }, comment.user || '未知用户'),
+            h('span', { style: { color: 'var(--m-ink2)', fontWeight: 600 } }, comment.user || '未知用户'),
             h('span', null, formatTime(comment.createdAt))),
           h('div', {
-            style: { wordBreak: 'break-word', fontSize: 13, color: '#3f382e', lineHeight: 1.65 },
+            style: { wordBreak: 'break-word', fontSize: 13, color: 'var(--m-ink)', lineHeight: 1.65 },
             dangerouslySetInnerHTML: { __html: commentHtml(comment) },
-          }))) : (comments ? h('div', { style: { color: '#a89c88', fontSize: 13 } }, '还没有评论') : null),
+          }))) : (comments ? h('div', { style: { color: 'var(--m-muted)', fontSize: 13 } }, '还没有评论') : null),
         h('div', { style: { marginTop: 10 } },
           h('textarea', {
             rows: 3, value: draft, placeholder: '写评论…支持 Markdown，Ctrl/⌘+Enter 发布',
@@ -464,11 +429,29 @@ window.__ModuleLoader__.load({
           h('div', { style: { display: 'flex', justifyContent: 'flex-end', marginTop: 8 } },
             h('button', {
               type: 'button', onClick: onSubmit, disabled: posting || !draft.trim(),
-              style: { border: 0, background: '#3f382e', color: '#fff', borderRadius: 8, padding: '7px 18px', cursor: posting || !draft.trim() ? 'default' : 'pointer', fontSize: 13, opacity: posting || !draft.trim() ? 0.55 : 1 },
+              style: { border: 0, background: 'var(--m-primary)', color: 'var(--m-primary-ink)', borderRadius: 8, padding: '7px 18px', cursor: posting || !draft.trim() ? 'default' : 'pointer', fontSize: 13, opacity: posting || !draft.trim() ? 0.55 : 1 },
             }, posting ? '发布中…' : '发布评论'))))
     }
 
-    function Detail({ serial, detail, error, comments, commentsError, refreshError, orgId, onClose, onPostComment, onSave }) {
+    // 抽屉里的操作面板外壳：一行浅底、标题、控件、错误、取消
+    function PanelBar({ label, error, onCancel, children }) {
+      return h('div', {
+        style: {
+          display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap',
+          padding: '9px 16px', borderBottom: '1px solid var(--m-line)', background: 'var(--m-soft)', fontSize: 12.5,
+        },
+      },
+        h('span', { style: { color: 'var(--m-muted)' } }, label),
+        children,
+        error ? h('span', { role: 'alert', style: { color: 'var(--m-err)' } }, error) : null,
+        h('span', { style: { flex: 1 } }),
+        h('button', {
+          type: 'button', onClick: onCancel,
+          style: { border: 0, background: 'none', color: 'var(--m-muted)', cursor: 'pointer', fontSize: 12.5 },
+        }, '取消'))
+    }
+
+    function Detail({ serial, detail, error, comments, commentsError, refreshError, orgId, workspaces, canProcess, onClose, onPostComment, onSave, onMoveStatus, onProcessWorkspace }) {
       const contentRef = React.useRef(null)
       const previewRef = React.useRef(null)
       const membersRequestId = React.useRef(0)
@@ -484,8 +467,31 @@ window.__ModuleLoader__.load({
       const [draft, setDraft] = useState('')
       const [posting, setPosting] = useState(false)
       const [commentError, setCommentError] = useState('')
+      const [moveOpen, setMoveOpen] = useState(false)
+      const [statuses, setStatuses] = useState(null)
+      const [statusLoading, setStatusLoading] = useState(false)
+      const [statusError, setStatusError] = useState('')
+      const [moving, setMoving] = useState(false)
+      // 抽屉头部的小按钮共用一套样式，激活时压深一档
+      const headBtn = (active) => ({
+        border: '1px solid var(--m-line)', background: active ? 'var(--m-soft)' : 'var(--m-bg)',
+        color: active ? 'var(--m-ink)' : 'var(--m-ink2)', cursor: 'pointer',
+        borderRadius: 7, padding: '0 10px', height: 28, fontSize: 12.5,
+      })
+      const [processOpen, setProcessOpen] = useState(false)
+      const [processing, setProcessing] = useState(false)
+      const [processError, setProcessError] = useState('')
 
       useEffect(() => { previewRef.current = preview }, [preview])
+
+      // 换一张工作项时收起上一张的流转面板与状态列表
+      useEffect(() => {
+        setMoveOpen(false)
+        setProcessOpen(false)
+        setStatuses(null)
+        setStatusError('')
+        setProcessError('')
+      }, [detail && detail.id])
 
       useEffect(() => {
         const onKey = (event) => {
@@ -510,7 +516,7 @@ window.__ModuleLoader__.load({
             // 拿不到图就不要留任何可下载入口，只给一句提示
             const box = document.createElement('span')
             box.textContent = '图片需在云效网页登录后查看'
-            box.style.cssText = 'display:inline-block;padding:6px 10px;border:1px dashed #d8cfbd;border-radius:6px;color:#a89c88;font-size:12px'
+            box.style.cssText = 'display:inline-block;padding:6px 10px;border:1px dashed var(--m-line);border-radius:6px;color:var(--m-muted);font-size:12px'
             image.replaceWith(box)
             image.removeEventListener('error', fail)
           }
@@ -596,6 +602,64 @@ window.__ModuleLoader__.load({
         }
       }
 
+      async function toggleMove() {
+        setProcessOpen(false)
+        if (moveOpen) { setMoveOpen(false); return }
+        setMoveOpen(true)
+        setStatusError('')
+        // statuses 为 null 才拉取：失败也保持 null，收起后再点一次就是重试
+        if (statuses || statusLoading || !detail) return
+        setStatusLoading(true)
+        try {
+          setStatuses(await loadTransitions(detail.id, orgId))
+        } catch (err) {
+          setStatuses(null)
+          setStatusError(err.message)
+        } finally {
+          setStatusLoading(false)
+        }
+      }
+
+      async function submitMove(statusId) {
+        if (!statusId || moving) return
+        const status = (statuses || []).find((item) => item.id === statusId)
+        if (!status) return
+        setMoving(true)
+        setStatusError('')
+        try {
+          await onMoveStatus(status)
+          setMoveOpen(false)
+        } catch (err) {
+          setStatusError(err.message)
+        } finally {
+          setMoving(false)
+        }
+      }
+
+      function toggleProcess() {
+        setMoveOpen(false)
+        setProcessError('')
+        setProcessOpen((current) => !current)
+      }
+
+      async function submitProcess(workspaceId) {
+        if (!workspaceId || processing) return
+        setProcessing(true)
+        setProcessError('')
+        try {
+          await onProcessWorkspace(workspaceId)
+          setProcessOpen(false)
+        } catch (err) {
+          setProcessError(err.message)
+        } finally {
+          setProcessing(false)
+        }
+      }
+
+      const movable = (statuses || []).filter((item) => item.id !== (detail && detail.statusId))
+      const statusHint = statuses
+        ? (movable.length ? (moving ? '流转中…' : '选择目标状态') : '没有可流转的状态')
+        : (statusError ? '加载失败，收起后重试' : '加载中…')
       const rows = detail ? [
         ['状态', detail.status],
         ['优先级', detail.priority],
@@ -610,37 +674,60 @@ window.__ModuleLoader__.load({
       return h('div', {
         style: {
           position: 'fixed', inset: 0, zIndex: 60, display: 'flex', justifyContent: 'flex-end',
-          background: 'rgba(35,30,22,.22)', backdropFilter: 'blur(1px)',
+          background: 'var(--m-scrim)', backdropFilter: 'blur(1px)',
         },
         onClick: onClose,
       },
         h('aside', {
           onClick: (event) => event.stopPropagation(),
           style: {
-            width: 920, maxWidth: '92vw', height: '100%', background: '#fff', borderLeft: '1px solid #eae5da',
+            width: 920, maxWidth: '92vw', height: '100%', background: 'var(--m-bg)', borderLeft: '1px solid var(--m-line)',
             boxShadow: '-8px 0 28px rgba(50,40,25,.14)', display: 'flex', flexDirection: 'column',
-            font: '14px/1.55 system-ui, -apple-system, "PingFang SC", sans-serif', color: '#22201c',
+            font: '14px/1.55 system-ui, -apple-system, "PingFang SC", sans-serif', color: 'var(--m-ink)',
           },
         },
           h('header', {
-            style: { display: 'flex', alignItems: 'center', gap: 10, padding: '14px 16px', borderBottom: '1px solid #f0ece3' },
+            style: { display: 'flex', alignItems: 'center', gap: 10, padding: '14px 16px', borderBottom: '1px solid var(--m-line-soft)' },
           },
-            h('span', { style: { font: '600 12px/1.4 ui-monospace, Menlo, monospace', color: '#8a7f6b' } }, serial), // taste-skill-ignore: 工作项编号用等宽字体，扫视对齐（app-screens ID 规范）
+            h('span', { style: { font: '600 12px/1.4 ui-monospace, Menlo, monospace', color: 'var(--m-muted)' } }, serial), // taste-skill-ignore: 工作项编号用等宽字体，扫视对齐（app-screens ID 规范）
             h('span', { style: { flex: 1 } }),
             detail && !editing ? h('button', {
-              type: 'button', onClick: startEdit, title: '编辑工作项',
-              style: {
-                border: '1px solid #e6e2d9', background: '#fff', color: '#5c5346', cursor: 'pointer',
-                borderRadius: 7, padding: '0 10px', height: 28, fontSize: 12.5,
-              },
+              type: 'button', onClick: toggleMove, title: '流转状态',
+              'aria-expanded': moveOpen, style: headBtn(moveOpen),
+            }, moveOpen ? '收起流转' : '流转') : null,
+            detail && !editing && canProcess ? h('button', {
+              type: 'button', onClick: toggleProcess, title: '派发到工作区处理',
+              'aria-expanded': processOpen, style: headBtn(processOpen),
+            }, processOpen ? '收起处理' : '处理') : null,
+            detail && !editing ? h('button', {
+              type: 'button', onClick: startEdit, title: '编辑工作项', style: headBtn(false),
             }, '编辑') : null,
             h('button', {
               type: 'button', onClick: onClose, title: '关闭',
               style: {
-                border: '1px solid #e6e2d9', background: '#fff', color: '#776c5b', cursor: 'pointer',
+                border: '1px solid var(--m-line)', background: 'var(--m-bg)', color: 'var(--m-muted)', cursor: 'pointer',
                 borderRadius: 7, width: 28, height: 28, fontSize: 15, lineHeight: 1,
               },
             }, '×')),
+          detail && moveOpen ? h(PanelBar, { label: '流转到', error: statusError, onCancel: () => setMoveOpen(false) },
+            h('select', {
+              className: 'yx-select', value: '', disabled: moving || !statuses, autoFocus: true,
+              'aria-label': '选择目标状态', onClick: (event) => event.stopPropagation(),
+              onChange: (event) => submitMove(event.target.value),
+              style: { ...fieldStyle, minWidth: 168, background: 'var(--m-bg)' },
+            },
+              h('option', { value: '' }, statusHint),
+              movable.map((item) => h('option', { key: item.id, value: item.id }, item.name)))) : null,
+          detail && processOpen ? h(PanelBar, { label: '派发到', error: processError, onCancel: () => setProcessOpen(false) },
+            h('select', {
+              className: 'yx-select', value: '', disabled: processing || !workspaces.length, autoFocus: true,
+              'aria-label': '选择工作区', onClick: (event) => event.stopPropagation(),
+              onChange: (event) => submitProcess(event.target.value),
+              style: { ...fieldStyle, minWidth: 220, maxWidth: '60vw', background: 'var(--m-bg)' },
+            },
+              h('option', { value: '' }, workspaces.length ? (processing ? '启动中…' : '选择工作区') : '没有可用的工作区'),
+              workspaces.map((workspace) => h('option', { key: workspace.workspaceId, value: workspace.workspaceId },
+                `${workspace.title} · ${workspace.path.split('/').slice(-1)[0]}`)))) : null,
           h('div', {
             ref: contentRef,
             onClick: openPreview,
@@ -666,7 +753,7 @@ window.__ModuleLoader__.load({
                 onDraftChange: setDraft,
                 onSubmit: submitComment,
               }))
-              : (!error ? h('div', { style: { color: '#a89c88', fontSize: 13 } }, '加载中…') : null))),
+              : (!error ? h('div', { style: { color: 'var(--m-muted)', fontSize: 13 } }, '加载中…') : null))),
         preview ? h('div', {
           onClick: (event) => { event.stopPropagation(); setPreview(null) },
           style: {
@@ -697,11 +784,11 @@ window.__ModuleLoader__.load({
       const [saving, setSaving] = useState(false)
       const [error, setError] = useState(null)
       const [showPermissions, setShowPermissions] = useState(false)
-      const inputStyle = { width: '100%', boxSizing: 'border-box', border: '1px solid #e6e2d9', borderRadius: 7, padding: '7px 10px', fontSize: 13, outline: 'none' }
+      const inputStyle = { width: '100%', boxSizing: 'border-box', border: '1px solid var(--m-line)', background: 'var(--m-soft)', color: 'var(--m-ink)', borderRadius: 7, padding: '7px 10px', fontSize: 13, outline: 'none' }
 
       function field(key, label, extra) {
         return h('label', { style: { display: 'block', marginBottom: 12 } },
-          h('div', { style: { fontSize: 12, color: '#a1937c', marginBottom: 4 } }, label),
+          h('div', { style: { fontSize: 12, color: 'var(--m-muted)', marginBottom: 4 } }, label),
           h('input', {
             value: form[key],
             onChange: (event) => setForm((current) => ({ ...current, [key]: event.target.value })),
@@ -723,13 +810,13 @@ window.__ModuleLoader__.load({
       }
 
       return h('div', {
-        style: { position: 'fixed', inset: 0, zIndex: 65, background: 'rgba(35,30,22,.28)', display: 'grid', placeItems: 'center', padding: 24 },
+        style: { position: 'fixed', inset: 0, zIndex: 65, background: 'var(--m-scrim)', display: 'grid', placeItems: 'center', padding: 24 },
         onClick: onClose,
       },
         h('div', {
           onClick: (event) => event.stopPropagation(),
           style: {
-            width: 460, maxWidth: '94vw', background: '#fff', borderRadius: 14, padding: 20,
+            width: 460, maxWidth: '94vw', background: 'var(--m-bg)', borderRadius: 14, padding: 20,
             boxShadow: '0 18px 50px rgba(50,40,25,.24)',
             font: '14px/1.55 system-ui, -apple-system, "PingFang SC", sans-serif',
           },
@@ -739,54 +826,212 @@ window.__ModuleLoader__.load({
             h('span', { style: { flex: 1 } }),
             h('button', {
               type: 'button', onClick: onClose, title: '关闭',
-              style: { border: '1px solid #e6e2d9', background: '#fff', color: '#776c5b', borderRadius: 7, width: 28, height: 28, cursor: 'pointer', fontSize: 15 },
+              style: { border: '1px solid var(--m-line)', background: 'var(--m-bg)', color: 'var(--m-muted)', borderRadius: 7, width: 28, height: 28, cursor: 'pointer', fontSize: 15 },
             }, '×')),
           field('token', `令牌${initial.hasToken ? '（已配置，留空不修改）' : ''}`, { type: 'password', placeholder: 'x-yunxiao-token' }),
           h('button', {
             type: 'button', onClick: () => setShowPermissions(true),
-            style: { display: 'block', marginTop: -8, marginBottom: 12, padding: 0, border: 0, background: 'none', color: '#8b7551', cursor: 'pointer', fontSize: 12, textDecoration: 'underline' },
+            style: { display: 'block', marginTop: -8, marginBottom: 12, padding: 0, border: 0, background: 'none', color: 'var(--m-muted)', cursor: 'pointer', fontSize: 12, textDecoration: 'underline' },
           }, '查看权限要求'),
           showPermissions ? h('div', {
             role: 'dialog', 'aria-modal': true, 'aria-labelledby': 'yunxiao-permissions-title',
             onClick: () => setShowPermissions(false),
-            style: { position: 'fixed', inset: 0, zIndex: 70, background: 'rgba(35,30,22,.28)', display: 'grid', placeItems: 'center', padding: 24 },
+            style: { position: 'fixed', inset: 0, zIndex: 70, background: 'var(--m-scrim)', display: 'grid', placeItems: 'center', padding: 24 },
           }, h('div', {
             onClick: (event) => event.stopPropagation(),
-            style: { width: 400, maxWidth: '94vw', background: '#fff', borderRadius: 12, padding: 20, boxShadow: '0 18px 50px rgba(50,40,25,.24)', font: '14px/1.65 system-ui, -apple-system, "PingFang SC", sans-serif' },
+            style: { width: 400, maxWidth: '94vw', background: 'var(--m-bg)', borderRadius: 12, padding: 20, boxShadow: '0 18px 50px rgba(50,40,25,.24)', font: '14px/1.65 system-ui, -apple-system, "PingFang SC", sans-serif' },
           },
             h('div', { id: 'yunxiao-permissions-title', style: { fontSize: 15, fontWeight: 650, marginBottom: 10 } }, '运行令牌权限要求'),
-            h('div', { style: { color: '#625b50' } },
+            h('div', { style: { color: 'var(--m-ink2)' } },
               h('p', { style: { margin: '0 0 8px' } }, '令牌必须具备项目和工作项的读取权限，否则插件无法读取并展示云效数据。中心版还需填写组织 ID。'),
               h('p', { style: { margin: '0 0 8px' } }, '组织列表需要组织读取权限；没有该权限时，可使用已填写的当前组织 ID，但无法浏览其他组织。'),
               h('p', { style: { margin: 0 } }, '如需创建工作项、流转状态或发表评论，还需具备相应的工作项写入权限；缺少写权限时这些操作会失败。')),
-            h('button', { type: 'button', onClick: () => setShowPermissions(false), style: { display: 'block', margin: '16px 0 0 auto', border: 0, borderRadius: 7, padding: '7px 14px', background: '#3f382e', color: '#fff', cursor: 'pointer' } }, '知道了')))
+            h('button', { type: 'button', onClick: () => setShowPermissions(false), style: { display: 'block', margin: '16px 0 0 auto', border: 0, borderRadius: 7, padding: '7px 14px', background: 'var(--m-primary)', color: 'var(--m-primary-ink)', cursor: 'pointer' } }, '知道了')))
             : null,
           field('organizationId', '组织 ID（中心版必填，Region 版留空）'),
           field('baseUrl', 'API 域名（留空用默认 openapi-rdc.aliyuncs.com）'),
           h('label', { style: { display: 'block', marginBottom: 14 } },
-            h('div', { style: { fontSize: 12, color: '#a1937c', marginBottom: 4 } }, '版本'),
+            h('div', { style: { fontSize: 12, color: 'var(--m-muted)', marginBottom: 4 } }, '版本'),
             h('select', {
               value: form.edition,
               onChange: (event) => setForm((current) => ({ ...current, edition: event.target.value })),
-              style: { ...inputStyle, background: '#fff' },
+              style: { ...inputStyle, background: 'var(--m-bg)' },
             },
               h('option', { value: '' }, '自动（有组织 ID 走中心版）'),
               h('option', { value: 'center' }, '中心版'),
               h('option', { value: 'region' }, 'Region 版'))),
-          error ? h('div', { style: { color: '#a3342b', background: '#fdf1ef', borderRadius: 8, padding: '7px 10px', fontSize: 12.5, marginBottom: 10 } }, error) : null,
-          h('div', { style: { fontSize: 11.5, color: '#b3a893', marginBottom: 12 } }, `保存到 ${initial.store || '本地配置文件'}；未填的项回退到插件配置和环境变量。`),
+          error ? h('div', { style: { color: 'var(--m-err)', background: 'var(--m-err-bg)', borderRadius: 8, padding: '7px 10px', fontSize: 12.5, marginBottom: 10 } }, error) : null,
+          h('div', { style: { fontSize: 11.5, color: 'var(--m-muted)', marginBottom: 12 } }, `保存到 ${initial.store || '本地配置文件'}；未填的项回退到插件配置和环境变量。`),
           h('div', { style: { display: 'flex', gap: 8, justifyContent: 'flex-end' } },
             h('button', {
               type: 'button', onClick: onClose,
-              style: { border: '1px solid #e6e2d9', background: '#fff', color: '#5c5346', borderRadius: 8, padding: '7px 16px', cursor: 'pointer', fontSize: 13 },
+              style: { border: '1px solid var(--m-line)', background: 'var(--m-bg)', color: 'var(--m-ink2)', borderRadius: 8, padding: '7px 16px', cursor: 'pointer', fontSize: 13 },
             }, '取消'),
             h('button', {
               type: 'button', onClick: save, disabled: saving,
-              style: { border: 0, background: '#3f382e', color: '#fff', borderRadius: 8, padding: '7px 18px', cursor: saving ? 'default' : 'pointer', fontSize: 13, opacity: saving ? 0.7 : 1 },
+              style: { border: 0, background: 'var(--m-primary)', color: 'var(--m-primary-ink)', borderRadius: 8, padding: '7px 18px', cursor: saving ? 'default' : 'pointer', fontSize: 13, opacity: saving ? 0.7 : 1 },
             }, saving ? '保存中…' : '保存'))))
     }
 
+    // 台账式看板的样式表：内联样式做不了 media query 与 :hover，这两类规则放这里
+    const CSS = `
+.yx-app{
+  --ink:#1b1916;--ink2:#4c463b;--muted:#6f6659;--line:#e6e0d3;--line-soft:#f0ebdf;
+  --hover:rgba(28,24,18,.045);--seg:#f2eee4;--seg-on:#fff;--ctl:#fff;--ctl-ink:#1b1916;
+  --primary:#1b1916;--primary-ink:#fcfbf7;--primary-hover:#322d25;
+  --sheet:#fff;--ava-bg:#efe8d9;--ava-ink:#7d7462;--act:#5c5346;--act-hover:#eae3d4;
+  --icon:#a89e8b;--focus:#bdb3a0;--err:#a3342b;--err-bg:#fdf1ef;--err-ink:#8f2f1f;
+  --ok:#2a6b48;--ok-bg:#f1f8f3;--spin-track:#c8bfae;--drop:rgba(180,121,31,.07);
+  /* 弹层复用看板 token：语义相同的颜色只定义一次，深色主题自动跟随 */
+  --m-bg:var(--sheet);--m-soft:var(--seg);--m-line:var(--line);--m-line-soft:var(--line-soft);
+  --m-ink:var(--ink);--m-ink2:var(--ink2);--m-muted:var(--muted);--m-primary:var(--primary);
+  --m-primary-ink:var(--primary-ink);--m-err:var(--err);--m-err-bg:var(--err-bg);--m-ok:var(--ok);--m-link:#2f6bb8;
+  --m-warn:#8a5a1f;--m-warn-bg:#fdf6e6;--m-warn-line:#f3e2bd;--m-scrim:rgba(35,30,22,.3);
+  height:100%;box-sizing:border-box;overflow:hidden;display:flex;flex-direction:column;
+  background:transparent;color:var(--ink);color-scheme:light;
+  font:14px/1.5 system-ui,-apple-system,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+  -webkit-font-smoothing:antialiased;
+}
+.yx-app[data-yx-theme="dark"]{
+  --ink:#eae4d8;--ink2:#c6bdac;--muted:#a2988a;--line:#3b352b;--line-soft:#2e2a23;
+  --hover:rgba(255,255,255,.05);--seg:#262219;--seg-on:#3a342a;--ctl:#201d18;--ctl-ink:#eae4d8;
+  --primary:#eae4d8;--primary-ink:#1a1712;--primary-hover:#f4eee2;
+  --sheet:#1f1c17;--ava-bg:#332e25;--ava-ink:#b8ae9c;--act:#cbc2b2;--act-hover:#332e25;
+  --icon:#7d7565;--focus:#5a5142;--err:#eab3a8;--err-bg:#3a211b;--err-ink:#f0b3a6;
+  --ok:#8fd3a8;--ok-bg:#1b3325;--spin-track:#4a4335;--drop:rgba(180,121,31,.16);
+  /* 其余 --m-* 由上面的别名跟随本主题，只覆盖没有对应看板 token 的几项 */
+  --m-link:#8ab4e8;
+  --m-warn:#e0b070;--m-warn-bg:#3a2d18;--m-warn-line:#584328;--m-scrim:rgba(0,0,0,.58);
+  color-scheme:dark;
+}
+.yx-bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px 10px;padding:11px 20px;border-bottom:1px solid var(--line);flex:none}
+.yx-h1{margin:0;font-size:15px;font-weight:650;letter-spacing:-.01em;white-space:nowrap}
+.yx-i-brand{display:flex;align-items:center;gap:8px;min-width:0}
+.yx-select{border:1px solid var(--line);background:var(--ctl);border-radius:5px;padding:4px 7px;font:inherit;font-size:12.5px;color:var(--ctl-ink);max-width:190px;min-width:0;flex:none;outline:none;text-overflow:ellipsis}
+.yx-select:focus{border-color:var(--focus)}
+.yx-seg{display:flex;background:var(--seg);border-radius:6px;padding:2px;flex:none}
+.yx-seg button{border:0;background:none;font:inherit;font-size:12.5px;color:var(--muted);padding:3px 10px;border-radius:4px;cursor:pointer}
+.yx-seg button[aria-pressed="true"]{background:var(--seg-on);color:var(--ink);box-shadow:0 1px 2px rgba(0,0,0,.12)}
+.yx-search-row{display:contents}
+.yx-search{position:relative;flex:1 1 220px;max-width:320px;min-width:0}
+.yx-input{width:100%;box-sizing:border-box;border:1px solid var(--line);background:var(--ctl);border-radius:5px;padding:5px 9px 5px 28px;font:inherit;font-size:13px;color:var(--ctl-ink);outline:none}
+.yx-input:focus{border-color:var(--focus)}
+.yx-input::placeholder{color:var(--muted)}
+.yx-search svg{position:absolute;left:9px;top:50%;transform:translateY(-50%);color:var(--icon);pointer-events:none}
+.yx-actions{display:flex;align-items:center;gap:6px;margin-left:auto;flex:none}
+.yx-total{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+.yx-btn{border:0;background:none;font:inherit;font-size:12.5px;color:var(--muted);padding:5px 6px;border-radius:4px;cursor:pointer;white-space:nowrap}
+.yx-btn:hover{color:var(--ink);background:var(--hover)}
+.yx-btn:disabled{cursor:default;opacity:.55}
+.yx-new{border:0;background:var(--primary);color:var(--primary-ink);font:inherit;font-size:12.5px;padding:6px 12px;border-radius:5px;cursor:pointer;white-space:nowrap;flex:none}
+.yx-new:hover{background:var(--primary-hover)}
+.yx-new:disabled{opacity:.45;cursor:default}
+.yx-more{display:none}
+.yx-i-badge{display:inline-flex}
+.yx-spin{display:inline-block;width:10px;height:10px;border-radius:50%;border:2px solid var(--spin-track);border-top-color:var(--act);animation:yx-spin .7s linear infinite;margin-right:5px;vertical-align:-1px}
+.yx-notice{padding:7px 20px;font-size:12.5px;border-bottom:1px solid var(--line);background:var(--err-bg);color:var(--err-ink)}
+.yx-notice[data-kind="ok"]{background:var(--ok-bg);color:var(--ok)}
+.yx-note{display:grid;place-items:center;gap:6px;padding:44px 20px;color:var(--muted);font-size:13px}
+.yx-group{flex:1;min-height:0;display:flex;flex-direction:column}
+.yx-group-label{font-size:12px;font-weight:600;color:var(--muted);padding:10px 20px 0}
+.yx-board{flex:1;min-height:0;display:flex;align-items:stretch;overflow:auto;padding:0 20px;scrollbar-gutter:stable}
+.yx-col{flex:1 1 0;min-width:${COLUMN_MIN_WIDTH}px;display:flex;flex-direction:column;min-height:0}
+.yx-col + .yx-col{border-left:1px solid var(--line)}
+.yx-head{flex:none;display:flex;align-items:center;gap:7px;padding:11px 14px 9px;border-bottom:1px solid var(--line)}
+.yx-dot{width:6px;height:6px;border-radius:50%;flex:none}
+.yx-name{font-size:13px;font-weight:650;letter-spacing:.01em;white-space:nowrap;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.yx-count{margin-left:auto;font-size:13px;font-weight:600;color:var(--ink2);font-variant-numeric:tabular-nums;white-space:nowrap;padding-left:8px}
+.yx-rows{padding-bottom:28px}
+.yx-row{position:relative;padding:9px 14px 10px;border-bottom:1px solid var(--line-soft);cursor:grab}
+.yx-row:hover{background:var(--hover)}
+.yx-r1{display:flex;align-items:baseline;justify-content:space-between;gap:8px;white-space:nowrap}
+.yx-serial{font-family:ui-monospace,"SF Mono",SFMono-Regular,Menlo,monospace;font-size:12px;color:var(--muted);letter-spacing:.01em}
+.yx-time{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+.yx-title{margin:3px 0 7px;font-size:14px;line-height:1.42;color:var(--ink);word-break:break-word;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.yx-meta{display:flex;align-items:center;gap:10px;font-size:12px;color:var(--muted);min-height:16px}
+.yx-who{display:inline-flex;align-items:center;gap:5px;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.yx-ava{width:16px;height:16px;flex:none;border-radius:50%;background:var(--ava-bg);color:var(--ava-ink);display:inline-grid;place-items:center;font-size:9.5px}
+.yx-prio{display:inline-flex;align-items:center;gap:4px;flex:none}
+.yx-pd{width:5px;height:5px;border-radius:50%}
+.yx-acts{margin-left:auto;display:flex;align-items:center;gap:2px;opacity:0;pointer-events:none;transition:opacity .12s;flex:none}
+.yx-row:hover .yx-acts{opacity:1;pointer-events:auto}
+.yx-act{border:0;background:none;font:inherit;font-size:12px;color:var(--act);padding:1px 4px;border-radius:4px;cursor:pointer}
+.yx-act:hover{background:var(--act-hover)}
+.yx-inline-select{margin-top:7px;width:100%;box-sizing:border-box;border:1px solid var(--line);border-radius:5px;padding:4px 7px;font:inherit;font-size:12px;background:var(--ctl);color:var(--ctl-ink)}
+.yx-error{margin-top:7px;font-size:12px;color:var(--err);background:var(--err-bg);border-radius:5px;padding:4px 8px}
+.yx-empty{padding:20px 14px;font-size:12.5px;color:var(--muted)}
+.yx-sheet{position:fixed;inset:0;z-index:72;background:var(--m-scrim);display:flex;align-items:flex-end}
+.yx-sheet-panel{width:100%;box-sizing:border-box;background:var(--sheet);border-radius:14px 14px 0 0;padding:16px 16px 20px;display:flex;flex-direction:column;gap:10px;box-shadow:0 -8px 30px rgba(0,0,0,.28)}
+.yx-sheet-panel h2{margin:0 0 2px;font-size:15px;color:var(--ink)}
+.yx-sheet-panel label{display:block;font-size:12px;color:var(--muted);margin-bottom:3px}
+.yx-sheet-panel .yx-select{max-width:none;width:100%;box-sizing:border-box;padding:8px 10px;font-size:14px}
+.yx-sheet-actions{display:flex;gap:8px;margin-top:2px}
+.yx-sheet-actions .yx-btn{border:1px solid var(--line);background:var(--ctl);color:var(--ctl-ink);padding:8px 12px;font-size:13px;flex:1}
+.yx-sheet-panel .yx-new{width:100%;padding:10px;font-size:14px;margin-top:4px}
+@media (hover:none){.yx-acts{opacity:1;pointer-events:auto}}
+@media (max-width:880px){
+  .yx-bar{flex-wrap:wrap;gap:8px 10px;padding:10px 12px}
+  .yx-h1{font-size:14px}
+  .yx-i-brand{flex:1 1 auto}
+  .yx-i-brand .yx-select{max-width:96px}
+  .yx-i-org{display:none}
+  .yx-i-search{flex:1 1 100%;max-width:none}
+  .yx-search-row{display:flex;gap:8px;width:100%;order:1}
+  .yx-search{flex:1 1 auto;max-width:none}
+  .yx-input{font-size:14px;padding:8px 10px 8px 28px}
+  .yx-actions{display:contents}
+  .yx-i-filter,.yx-i-btn,.yx-i-total,.yx-i-badge{display:none}
+  .yx-more{display:inline-flex;align-items:center;border:1px solid var(--line);background:var(--ctl);border-radius:5px;padding:7px 12px;font:inherit;font-size:13px;color:var(--ctl-ink);cursor:pointer;flex:none}
+  .yx-notice{padding:7px 12px}
+  .yx-group-label{padding:8px 12px 0}
+  .yx-board{flex-direction:column;padding:0}
+  .yx-col{flex:none;min-width:0}
+  .yx-col + .yx-col{border-left:0;border-top:1px solid var(--line)}
+  .yx-head{padding:9px 12px 8px}
+  .yx-row{padding:10px 12px}
+  .yx-title{font-size:15px}
+  .yx-rows{padding-bottom:14px}
+}
+`
+
+    // 可流转状态列表：看板行内和详情抽屉都用这一份，避免两处各写一套错误处理
+    async function loadTransitions(id, orgId) {
+      return rpc('transitions', { id, orgId })
+    }
+
+    // 面板是透明底，配色必须跟着宿主走：宿主属性优先，其次采样宿主实际背景亮度
+    function hostIsDark() {
+      if (typeof document === 'undefined') return false
+      const root = document.documentElement
+      const body = document.body
+      if (!root) return false
+      if (body?.hasAttribute('data-ds-dark-theme')) return true
+      if (root.getAttribute('data-theme') === 'dark' || root.classList.contains('dark')) return true
+      const opaque = (value) => value && value !== 'transparent' && !/^rgba\(0, 0, 0, 0\)$/.test(value)
+      const sample = [body, root].filter(Boolean).map((el) => getComputedStyle(el).backgroundColor).find(opaque)
+      if (!sample) return window.matchMedia('(prefers-color-scheme: dark)').matches
+      const [r, g, b] = (sample.match(/[\d.]+/g) || []).slice(0, 3).map(Number)
+      const lin = (v) => { const c = v / 255; return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4 }
+      // 亮度低于 0.35 视为深色底（#17161a ≈ 0.01，#fcfbf7 ≈ 0.97，中间留足余量）
+      return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b) < 0.35
+    }
+
+    function useHostTheme() {
+      const [dark, setDark] = useState(() => hostIsDark())
+      useEffect(() => {
+        const sync = () => setDark(hostIsDark())
+        const observer = new MutationObserver(sync)
+        observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'data-theme', 'style'] })
+        if (document.body) observer.observe(document.body, { attributes: true, attributeFilter: ['class', 'data-theme', 'style', 'data-ds-dark-theme'] })
+        const media = window.matchMedia('(prefers-color-scheme: dark)')
+        media.addEventListener('change', sync)
+        return () => { observer.disconnect(); media.removeEventListener('change', sync) }
+      }, [])
+      return dark
+    }
+
     function Board({ ctx }) {
+      const dark = useHostTheme()
       const [projects, setProjects] = useState([])
       const [spaceId, setSpaceId] = useState(() => localStorage.getItem(SPACE_KEY) || '')
       const [category, setCategory] = useState('Req')
@@ -806,6 +1051,7 @@ window.__ModuleLoader__.load({
       const [dropTarget, setDropTarget] = useState(null)
       const [settings, setSettings] = useState(null)
       const [helpOpen, setHelpOpen] = useState(false)
+      const [sheetOpen, setSheetOpen] = useState(false)
       const [orgs, setOrgs] = useState({ organizations: [], organizationId: '', edition: '', error: null })
       const [versionInfo, setVersionInfo] = useState(null)
       const [upgradeState, setUpgradeState] = useState(null)
@@ -981,8 +1227,8 @@ window.__ModuleLoader__.load({
         }
         setCardError((prev) => ({ ...prev, [card.id]: '' }))
         try {
-          const statuses = await rpc('transitions', { id: card.id, orgId })
-          setOpen((prev) => ({ ...prev, [card.id]: statuses }))
+          const list = await loadTransitions(card.id, orgId)
+          setOpen((prev) => ({ ...prev, [card.id]: list }))
         } catch (err) {
           setCardError((prev) => ({ ...prev, [card.id]: err.message }))
         }
@@ -994,34 +1240,61 @@ window.__ModuleLoader__.load({
         await move(card, statusId)
       }
 
+      // 云效搜索索引有延迟：先本地搬卡片，避免看起来没生效
+      function applyLocalMove(card, statusId) {
+        setColumns((prev) => {
+          if (!prev) return prev
+          const target = prev.find((col) => col.id === statusId)
+          if (!target) return prev
+          return prev.map((col) => {
+            if (col.id === statusId) {
+              if (col.cards.some((item) => item.id === card.id)) return col
+              return { ...col, cards: [{ ...card, statusId, status: col.label }, ...col.cards], total: col.total + 1 }
+            }
+            if (!col.cards.some((item) => item.id === card.id)) return col
+            return { ...col, cards: col.cards.filter((item) => item.id !== card.id), total: Math.max(0, col.total - 1) }
+          })
+        })
+      }
+
+      // 等索引追平再对齐服务端，避免立刻拉回旧状态
+      async function syncBoard() {
+        setLoading(true)
+        try {
+          // 云效搜索索引有 1–2 秒延迟，等它追平再拉看板，否则会立刻看到旧状态
+          await new Promise((resolve) => setTimeout(resolve, 1500))
+          const board = await rpc('board', { spaceId, category, q, priority, orgId })
+          setColumns(board.columns)
+        } finally {
+          setLoading(false)
+        }
+      }
+
       async function move(card, statusId) {
         try {
           await rpc('transition', { id: card.id, status: statusId, orgId })
           setOpen((prev) => ({ ...prev, [card.id]: undefined }))
           setCardError((prev) => ({ ...prev, [card.id]: '' }))
-          // 云效搜索索引有延迟，先本地搬卡片，避免看起来没生效
-          setColumns((prev) => {
-            if (!prev) return prev
-            const target = prev.find((col) => col.id === statusId)
-            if (!target) return prev
-            return prev.map((col) => {
-              if (col.id === statusId) {
-                if (col.cards.some((item) => item.id === card.id)) return col
-                return { ...col, cards: [{ ...card, statusId, status: col.label }, ...col.cards], total: col.total + 1 }
-              }
-              if (!col.cards.some((item) => item.id === card.id)) return col
-              return { ...col, cards: col.cards.filter((item) => item.id !== card.id), total: Math.max(0, col.total - 1) }
-            })
-          })
-          setLoading(true)
-          // 等索引追平再对齐服务端，避免立刻拉回旧状态
-          await new Promise((resolve) => setTimeout(resolve, 1500))
-          const board = await rpc('board', { spaceId, category, q, priority, orgId })
-          setColumns(board.columns)
+          applyLocalMove(card, statusId)
+          await syncBoard()
         } catch (err) {
           setCardError((prev) => ({ ...prev, [card.id]: err.message }))
-        } finally {
-          setLoading(false)
+        }
+      }
+
+      // 详情抽屉里流转：失败向上抛给抽屉展示，成功后同步抽屉与看板
+      async function moveFromDetail(status) {
+        const card = detail && detail.detail
+        if (!card) throw new Error('工作项还没加载完，无法流转')
+        await rpc('transition', { id: card.id, status: status.id, orgId })
+        setDetail((prev) => (prev && prev.detail
+          ? { ...prev, detail: { ...prev.detail, statusId: status.id, status: status.name } }
+          : prev))
+        applyLocalMove(card, status.id)
+        try {
+          await syncBoard()
+        } catch {
+          // 看板刷新失败不影响已经成功的流转
         }
       }
 
@@ -1090,36 +1363,69 @@ window.__ModuleLoader__.load({
         setTick((value) => value + 1)
       }
 
-      async function processIn(card, workspaceId) {
+      // 派发会话的提示词，看板行内与详情抽屉共用
+      function workspacePrompt(card) {
         const kind = card.category === 'Bug' ? '缺陷' : '需求'
         const phaseLabel = PHASE_LABEL[card.category] || PHASE_LABEL.Req
+        return [
+          `处理云效${kind} ${card.serialNumber}：${card.subject}`,
+          '',
+          `工作项 id：${card.id}`,
+          `项目 spaceId：${card.spaceId || spaceId}`,
+          '',
+          `用本插件的工具读工作项：yunxiao_workitems({ action: "detail", id: "${card.id}" })。`,
+          `状态已按开发阶段自动流转：开始开发 → ${phaseLabel.start}，提交并推送后调用 yunxiao_transition({ id: "${card.id}", phase: "pushed" }) 改为 ${phaseLabel.pushed}。`,
+          `每完成一处需求改动，用 yunxiao_comment({ id: "${card.id}", content: "改了什么、为什么、怎么验证" }) 把改动写进需求评论留档。`,
+          `代码推送到 Codeup 后，再调用 yunxiao_comment 并带上 commits：sha、提交标题、Codeup 提交页 url，提交记录会关联到需求；提交信息里也带上 #${card.serialNumber}。`,
+          '不要用 curl 调云效接口，也不要加载 yunxiao-dev 技能，插件工具已经覆盖详情、图片、状态流转、评论留档和提交关联。',
+        ].join('\n')
+      }
+
+      // 启动工作区会话并把工作项流转到开发阶段；失败抛给调用方决定怎么提示
+      async function dispatchToWorkspace(card, workspaceId) {
+        const phaseLabel = PHASE_LABEL[card.category] || PHASE_LABEL.Req
+        ctx.uiWorkspace.startSession(workspaceId, { prompt: workspacePrompt(card), whenDraftExists: 'replace' })
+        let updated
         try {
-          ctx.uiWorkspace.startSession(workspaceId, {
-            prompt: [
-              `处理云效${kind} ${card.serialNumber}：${card.subject}`,
-              '',
-              `工作项 id：${card.id}`,
-              `项目 spaceId：${card.spaceId || spaceId}`,
-              '',
-              `用本插件的工具读工作项：yunxiao_workitems({ action: "detail", id: "${card.id}" })。`,
-              `状态已按开发阶段自动流转：开始开发 → ${phaseLabel.start}，提交并推送后调用 yunxiao_transition({ id: "${card.id}", phase: "pushed" }) 改为 ${phaseLabel.pushed}。`,
-              `每完成一处需求改动，用 yunxiao_comment({ id: "${card.id}", content: "改了什么、为什么、怎么验证" }) 把改动写进需求评论留档。`,
-              `代码推送到 Codeup 后，再调用 yunxiao_comment 并带上 commits：sha、提交标题、Codeup 提交页 url，提交记录会关联到需求；提交信息里也带上 #${card.serialNumber}。`,
-              '不要用 curl 调云效接口，也不要加载 yunxiao-dev 技能，插件工具已经覆盖详情、图片、状态流转、评论留档和提交关联。',
-            ].join('\n'),
-            whenDraftExists: 'replace',
-          })
+          // 接口返回更新后的工作项，抽屉据此同步状态文案与 statusId
+          updated = await rpc('transition', { id: card.id, phase: 'start', orgId })
+        } catch (err) {
+          throw new Error(`状态未改为${phaseLabel.start}：${err.message}`)
+        }
+        try {
+          const board = await rpc('board', { spaceId, category, q, priority, orgId })
+          setColumns(board.columns)
+        } catch {
+          // 看板刷新失败不影响已经启动的会话
+        }
+        return updated
+      }
+
+      async function processIn(card, workspaceId) {
+        try {
+          await dispatchToWorkspace(card, workspaceId)
           setPicker(null)
         } catch (err) {
           setCardError((prev) => ({ ...prev, [card.id]: err.message }))
         }
-        try {
-          await rpc('transition', { id: card.id, phase: 'start', orgId })
-          const board = await rpc('board', { spaceId, category, q, priority, orgId })
-          setColumns(board.columns)
-        } catch (err) {
-          setCardError((prev) => ({ ...prev, [card.id]: `状态未改为${phaseLabel.start}：${err.message}` }))
-        }
+      }
+
+      // 详情抽屉里派发：失败抛给抽屉展示，成功后状态改成开发阶段
+      async function processFromDetail(workspaceId) {
+        const card = detail && detail.detail
+        if (!card) throw new Error('工作项还没加载完，无法派发')
+        const updated = await dispatchToWorkspace(card, workspaceId)
+        const phaseLabel = (PHASE_LABEL[card.category] || PHASE_LABEL.Req).start
+        setDetail((prev) => (prev && prev.detail
+          ? {
+            ...prev,
+            detail: {
+              ...prev.detail,
+              status: (updated && updated.status) || phaseLabel,
+              statusId: (updated && updated.statusId) || prev.detail.statusId,
+            },
+          }
+          : prev))
       }
 
       async function openSettings() {
@@ -1169,114 +1475,81 @@ window.__ModuleLoader__.load({
         group.columns.push(col)
       }
 
-      return h('div', {
-        style: {
-          height: '100%', boxSizing: 'border-box', overflow: 'hidden', display: 'flex', flexDirection: 'column',
-          background: '#f7f5f0', color: '#22201c', padding: '16px 20px',
-          font: '14px/1.5 system-ui, -apple-system, "PingFang SC", sans-serif',
-        },
-      },
-        h('style', null, '@keyframes yx-spin{to{transform:rotate(360deg)}}'),
-        h('div', { style: { display: 'flex', alignItems: 'baseline', gap: 10, marginBottom: 12, flex: 'none' } },
-          h('h1', { style: { margin: 0, fontSize: 18, fontWeight: 650, letterSpacing: '-.01em' } }, '云效进度'),
-          loading ? h('span', { style: { fontSize: 12, color: '#a89c88' } }, '加载中…') : null,
-          h('span', { style: { flex: 1 } }),
-          createResult ? h('span', { role: 'status', style: { fontSize: 12, color: '#2f8a5f' } }, createResult) : null,
-          error ? h('span', { style: { fontSize: 12, color: '#a3342b' } }, error.message) : null,
-          h(VersionBadge, { info: versionInfo, state: upgradeState, onUpgrade: upgradePlugin })),
+      const totalCount = (columns || []).reduce((sum, col) => sum + (col.total || 0), 0)
+      const notice = createResult || (error ? error.message : '')
 
-        h('div', {
-          style: {
-            display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 12, flex: 'none',
-            background: '#fff', border: '1px solid #eae5da', borderRadius: 10, padding: '8px 10px',
-          },
-        },
-          h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', minWidth: 0 } },
-          orgs.organizations.length > 0 && orgs.edition !== 'region' ? h('select', {
-            value: orgs.organizationId,
-            title: orgs.error ? `组织列表读取失败：${orgs.error}` : '切换组织',
-            onChange: (event) => chooseOrg(event.target.value),
-            style: { ...fieldStyle, maxWidth: 220 },
-          }, [
-            orgs.organizationId ? null : h('option', { key: '__none', value: '' }, '选择组织'),
-            ...orgs.organizations.map((org) => h('option', { key: org.id, value: org.id }, org.name || org.id)),
-          ]) : null,
-          h('select', { value: spaceId, onChange: (event) => chooseSpace(event.target.value), style: fieldStyle },
-            projects.length ? null : h('option', { value: '' }, '尚无项目'),
-            projects.map((project) => h('option', { key: project.id, value: project.id }, project.name || project.code || project.id))),
-          h('div', { style: { display: 'flex', background: '#f4f1ea', borderRadius: 7, padding: 2 } },
+      return h('div', { className: 'yx-app', 'data-yx-theme': dark ? 'dark' : 'light' },
+        h('style', null, CSS),
+        h('header', { className: 'yx-bar' },
+          h('div', { className: 'yx-i-brand' },
+            h('h1', { className: 'yx-h1' }, '云效进度'),
+            projects.length ? h('select', {
+              className: 'yx-select', value: spaceId, 'aria-label': '项目', title: '切换项目',
+              onChange: (event) => chooseSpace(event.target.value),
+            },
+              projects.map((project) => h('option', { key: project.id, value: project.id }, project.name || project.code || project.id))) : null,
+            orgs.organizations.length > 0 && orgs.edition !== 'region' ? h('select', {
+              className: 'yx-select yx-i-org', value: orgs.organizationId, 'aria-label': '组织',
+              title: orgs.error ? `组织列表读取失败：${orgs.error}` : '切换组织',
+              onChange: (event) => chooseOrg(event.target.value),
+            },
+              orgs.organizationId ? null : h('option', { key: '__none', value: '' }, '选择组织'),
+              orgs.organizations.map((org) => h('option', { key: org.id, value: org.id }, org.name || org.id))) : null),
+          h('div', { className: 'yx-seg', role: 'group', 'aria-label': '工作项类型' },
             [['Req', '需求'], ['Bug', '缺陷']].map(([value, label]) => h('button', {
-              key: value,
-              type: 'button',
+              key: value, type: 'button', 'aria-pressed': category === value,
               onClick: () => setCategory(value),
-              style: {
-                cursor: 'pointer', border: 0, borderRadius: 5, padding: '5px 12px', fontSize: 12.5,
-                background: category === value ? '#fff' : 'transparent',
-                color: category === value ? '#22201c' : '#7c715f',
-                boxShadow: category === value ? '0 1px 2px rgba(60,50,30,.12)' : 'none',
-              },
             }, label))),
-          h('button', {
-            type: 'button', onClick: openCreate, disabled: !spaceId,
-            style: { ...fieldStyle, background: '#3f382e', color: '#fff', borderColor: '#3f382e', cursor: spaceId ? 'pointer' : 'default' },
-          }, '新建需求/缺陷')),
-          h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', minWidth: 0 } },
-          h('input', {
-            value: draft, placeholder: '搜索编号或标题', onChange: (event) => setDraft(event.target.value),
-            style: { ...fieldStyle, width: 'auto', flex: '1 1 200px', minWidth: 120 },
-          }),
-          h('select', { value: priority, onChange: (event) => setPriority(event.target.value), style: fieldStyle },
+          h('div', { className: 'yx-search-row' },
+            h('label', { className: 'yx-search' },
+              h('svg', {
+                width: 13, height: 13, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
+                strokeWidth: 2, 'aria-hidden': true,
+              }, h('circle', { cx: 10.5, cy: 10.5, r: 6.5 }), h('path', { d: 'm15.5 15.5 4 4' })),
+              h('input', {
+                className: 'yx-input', value: draft, placeholder: '搜索编号或标题', 'aria-label': '搜索编号或标题',
+                onChange: (event) => setDraft(event.target.value),
+              })),
+            h('button', { className: 'yx-more', type: 'button', onClick: () => setSheetOpen(true) }, '筛选')),
+          h('select', {
+            className: 'yx-select yx-i-filter', value: priority, 'aria-label': '优先级',
+            onChange: (event) => setPriority(event.target.value),
+          },
             h('option', { value: '' }, '全部优先级'),
             PRIORITIES.map((level) => h('option', { key: level.id, value: level.id }, level.label))),
-          h('select', { value: assignee, onChange: (event) => setAssignee(event.target.value), style: fieldStyle },
+          h('select', {
+            className: 'yx-select yx-i-filter', value: assignee, 'aria-label': '负责人',
+            onChange: (event) => setAssignee(event.target.value),
+          },
             h('option', { value: '' }, '全部负责人'),
             people.map((name) => h('option', { key: name, value: name }, name))),
+          h('div', { className: 'yx-actions' },
+          h('span', { className: 'yx-total yx-i-total' }, `${totalCount} 项`),
           h('button', {
-            type: 'button',
-            onClick: () => { setQ(draft.trim()); setTick((value) => value + 1) },
-            disabled: loading,
-            style: {
-              ...fieldStyle, color: '#5c5346', background: '#faf8f3',
-              cursor: loading ? 'default' : 'pointer', opacity: loading ? 0.6 : 1,
-              display: 'inline-flex', alignItems: 'center', gap: 6,
-            },
+            className: 'yx-btn yx-i-btn', type: 'button', disabled: loading,
+            onClick: () => setTick((value) => value + 1),
           },
-            loading ? h('span', {
-              'aria-hidden': true,
-              style: {
-                display: 'inline-block', width: 10, height: 10, borderRadius: '50%',
-                border: '2px solid #c8bfae', borderTopColor: '#5c5346',
-                animation: 'yx-spin .7s linear infinite',
-              },
-            }) : null,
+            loading ? h('span', { className: 'yx-spin', 'aria-hidden': true }) : null,
             loading ? '刷新中' : '刷新'),
-          h('button', {
-            type: 'button', onClick: openSettings,
-            style: { ...fieldStyle, cursor: 'pointer', color: '#5c5346' },
-          }, '设置'),
-          h('button', {
-            type: 'button', onClick: () => setHelpOpen(true),
-            style: { ...fieldStyle, cursor: 'pointer', color: '#5c5346' },
-          }, '帮助'))),
+          h('button', { className: 'yx-btn yx-i-btn', type: 'button', onClick: openSettings }, '设置'),
+          h('button', { className: 'yx-btn yx-i-btn', type: 'button', onClick: () => setHelpOpen(true) }, '帮助'),
+          h('span', { className: 'yx-i-badge' }, h(VersionBadge, { info: versionInfo, state: upgradeState, onUpgrade: upgradePlugin })),
+          h('button', { className: 'yx-new yx-i-new', type: 'button', onClick: openCreate, disabled: !spaceId }, '新建'))),
 
-        note ? h('div', {
-          style: {
-            display: 'grid', placeItems: 'center', gap: 6, padding: '56px 0', color: '#8a7f6b',
-            background: '#fff', border: '1px dashed #e3ded2', borderRadius: 12,
-          },
-        }, h(Icon), h('div', { style: { fontSize: 13 } }, note)) : null,
+        notice ? h('div', { className: 'yx-notice', role: error ? 'alert' : 'status', 'data-kind': error ? 'error' : 'ok' }, notice) : null,
+        note ? h('div', { className: 'yx-note' }, h(Icon), h('div', null, note)) : null,
 
-        groups.map((group) => h('div', { key: group.category, style: { flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', marginBottom: 0 } },
-          groups.length > 1 ? h('div', {
-            style: { fontSize: 12, fontWeight: 600, color: '#8a7f6b', marginBottom: 8 },
-          }, group.category === 'Bug' ? '缺陷' : '需求') : null,
-          h('div', { style: { display: 'flex', gap: 12, overflowX: 'auto', overflowY: 'hidden', alignItems: 'stretch', flex: 1, minHeight: 0, paddingBottom: 16, scrollbarGutter: 'stable' } },
+        groups.map((group) => h('div', { key: group.category, className: 'yx-group' },
+          groups.length > 1 ? h('div', { className: 'yx-group-label' }, group.category === 'Bug' ? '缺陷' : '需求') : null,
+          h('div', { className: 'yx-board' },
             group.columns.map((col) => {
               const visible = col.cards.filter((card) => !assignee || card.assignee === assignee)
               const color = STATUS_COLORS[col.label] || '#8a7f6b'
               const dropping = dropTarget === col.id && dragging !== null
               return h('section', {
                 key: `${col.category}:${col.id}`,
+                className: 'yx-col',
+                style: { background: dropping ? 'var(--drop)' : undefined },
                 onDragOver: (event) => {
                   if (!dragging) return
                   event.preventDefault()
@@ -1294,30 +1567,16 @@ window.__ModuleLoader__.load({
                   setDragging(null)
                   dropOn(col.id, cardId)
                 },
-                style: {
-                  // 等宽分配：6 列在一屏内放下，空列不塌缩也不撑爆
-                  flex: '1 1 0', minWidth: 0, maxWidth: 'none', background: '#fff',
-                  border: `1px solid ${dropping ? color : '#eae5da'}`,
-                  borderStyle: dropping ? 'dashed' : 'solid',
-                  borderRadius: 10, padding: '10px 10px 12px',
-                  display: 'flex', flexDirection: 'column', minHeight: 0,
-                  transition: 'border-color .12s ease, box-shadow .12s ease',
-                },
               },
-                h('header', { style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10, flex: 'none' } },
-                  h('span', { style: { width: 7, height: 7, borderRadius: '50%', background: color } }),
-                  h('span', { style: { fontSize: 13, fontWeight: 600, color: '#3f382e' } }, col.label),
-                  h('span', {
-                    style: {
-                      fontSize: 11, color: '#8a8172', background: '#f4f1ea', borderRadius: 999,
-                      padding: '1px 8px', fontVariantNumeric: 'tabular-nums',
-                    },
-                  }, col.total)),
-                h('div', { style: { flex: 1, minHeight: 0, overflowY: 'auto', overflowX: 'hidden', marginRight: -6, paddingRight: 6 } },
+                h('header', { className: 'yx-head' },
+                  h('span', { className: 'yx-dot', style: { background: color } }),
+                  h('span', { className: 'yx-name' }, col.label),
+                  h('span', { className: 'yx-count' }, col.total)),
+                h('div', { className: 'yx-rows' },
                   visible.length
                   ? visible.map((card) => h(Card, {
                     key: card.id,
-                    card: { ...card, statusColor: color },
+                    card,
                     statuses: open[card.id],
                     error: cardError[card.id],
                     workspaces,
@@ -1332,46 +1591,89 @@ window.__ModuleLoader__.load({
                     onMove: move,
                     onOpen: showDetail,
                   }))
-                  : h('div', { style: { fontSize: 12, color: '#b3a893', padding: '18px 0', textAlign: 'center' } }, '暂无')),
-              )
+                  : h('div', { className: 'yx-empty' }, '暂无')))
             })))),
+
+        sheetOpen ? h('div', { className: 'yx-sheet', onClick: () => setSheetOpen(false) },
+          h('div', { className: 'yx-sheet-panel', role: 'dialog', 'aria-modal': true, 'aria-label': '筛选', onClick: (event) => event.stopPropagation() },
+            h('h2', null, '筛选'),
+            h('div', null,
+              h('label', { htmlFor: 'yx-sheet-space' }, '项目'),
+              h('select', {
+                id: 'yx-sheet-space', className: 'yx-select', value: spaceId,
+                onChange: (event) => chooseSpace(event.target.value),
+              }, projects.map((project) => h('option', { key: project.id, value: project.id }, project.name || project.code || project.id)))),
+            orgs.organizations.length > 0 && orgs.edition !== 'region' ? h('div', null,
+              h('label', { htmlFor: 'yx-sheet-org' }, '组织'),
+              h('select', {
+                id: 'yx-sheet-org', className: 'yx-select', value: orgs.organizationId,
+                onChange: (event) => chooseOrg(event.target.value),
+              },
+                orgs.organizationId ? null : h('option', { key: '__none', value: '' }, '选择组织'),
+                orgs.organizations.map((org) => h('option', { key: org.id, value: org.id }, org.name || org.id)))) : null,
+            h('div', null,
+              h('label', { htmlFor: 'yx-sheet-priority' }, '优先级'),
+              h('select', {
+                id: 'yx-sheet-priority', className: 'yx-select', value: priority,
+                onChange: (event) => setPriority(event.target.value),
+              },
+                h('option', { value: '' }, '全部优先级'),
+                PRIORITIES.map((level) => h('option', { key: level.id, value: level.id }, level.label)))),
+            h('div', null,
+              h('label', { htmlFor: 'yx-sheet-assignee' }, '负责人'),
+              h('select', {
+                id: 'yx-sheet-assignee', className: 'yx-select', value: assignee,
+                onChange: (event) => setAssignee(event.target.value),
+              },
+                h('option', { value: '' }, '全部负责人'),
+                people.map((name) => h('option', { key: name, value: name }, name)))),
+            h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 12, color: 'var(--m-muted)' } },
+              h('span', null, '插件版本'),
+              h(VersionBadge, { info: versionInfo, state: upgradeState, onUpgrade: upgradePlugin })),
+            h('div', { className: 'yx-sheet-actions' },
+              h('button', { type: 'button', className: 'yx-btn', onClick: () => { setSheetOpen(false); setTick((value) => value + 1) } }, '刷新'),
+              h('button', { type: 'button', className: 'yx-btn', onClick: () => { setSheetOpen(false); openSettings() } }, '设置'),
+              h('button', { type: 'button', className: 'yx-btn', onClick: () => { setSheetOpen(false); setHelpOpen(true) } }, '帮助')),
+            h('button', { type: 'button', className: 'yx-new', onClick: () => setSheetOpen(false) }, '完成')))
+          : null,
+
         helpOpen ? h('div', {
           role: 'dialog', 'aria-modal': true, 'aria-labelledby': 'yunxiao-help-title',
           onClick: () => setHelpOpen(false),
-          style: { position: 'fixed', inset: 0, zIndex: 70, background: 'rgba(35,30,22,.28)', display: 'grid', placeItems: 'center', padding: 24 },
+          style: { position: 'fixed', inset: 0, zIndex: 70, background: 'var(--m-scrim)', display: 'grid', placeItems: 'center', padding: 24 },
         }, h('div', {
           onClick: (event) => event.stopPropagation(),
-          style: { width: 620, maxWidth: '94vw', maxHeight: '88vh', overflowY: 'auto', background: '#fff', borderRadius: 14, padding: 24, boxShadow: '0 18px 50px rgba(50,40,25,.24)', font: '13px/1.65 system-ui, -apple-system, "PingFang SC", sans-serif' },
+          style: { width: 620, maxWidth: '94vw', maxHeight: '88vh', overflowY: 'auto', background: 'var(--m-bg)', borderRadius: 14, padding: 24, boxShadow: '0 18px 50px rgba(50,40,25,.24)', font: '13px/1.65 system-ui, -apple-system, "PingFang SC", sans-serif' },
         },
           h('div', { style: { display: 'flex', alignItems: 'center', marginBottom: 16 } },
             h('h2', { id: 'yunxiao-help-title', style: { margin: 0, fontSize: 18, fontWeight: 650 } }, '云效插件使用帮助'),
             h('span', { style: { flex: 1 } }),
-            h('button', { type: 'button', onClick: () => setHelpOpen(false), 'aria-label': '关闭帮助', style: { border: '1px solid #e6e2d9', background: '#fff', color: '#776c5b', borderRadius: 7, width: 30, height: 30, cursor: 'pointer', fontSize: 16 } }, '×')),
+            h('button', { type: 'button', onClick: () => setHelpOpen(false), 'aria-label': '关闭帮助', style: { border: '1px solid var(--m-line)', background: 'var(--m-bg)', color: 'var(--m-muted)', borderRadius: 7, width: 30, height: 30, cursor: 'pointer', fontSize: 16 } }, '×')),
           [
             ['插件能力', '按状态查看云效需求和缺陷；查看工作项详情、描述图片、附件和评论；编辑标题、描述和负责人；直接发布评论；搜索编号或标题，并按优先级、负责人筛选；拖拽卡片流转状态；创建需求或缺陷；将工作项派发到工作区处理。'],
-            ['看板使用', '先选择组织（中心版）和项目，再切换「需求 / 缺陷」。输入编号或标题后点「刷新」搜索；优先级和负责人筛选会立即生效。拖动卡片到目标状态列即可流转。'],
-            ['详情与流转', '点击卡片查看状态、负责人、创建人、项目、时间、描述、附件和评论；详情内可直接发布评论，点「编辑」修改标题、描述和负责人；含图片/表格的描述保存前会二次确认。状态流转会调用云效接口；令牌无工作项写权限时，操作会失败，不会仅在本地改变状态。'],
+            ['看板使用', '先选择组织（中心版）和项目，再切换「需求 / 缺陷」。输入编号或标题后点「刷新」搜索；优先级和负责人筛选会立即生效。拖动工作项到目标状态列即可流转。'],
+            ['详情与流转', '点击工作项查看状态、负责人、创建人、项目、时间、描述、附件和评论；右上角「流转」可直接切换状态，不用回到看板；详情内可直接发布评论，点「编辑」修改标题、描述和负责人；含图片/表格的描述保存前会二次确认。状态流转会调用云效接口；令牌无工作项写权限时，操作会失败，不会仅在本地改变状态。'],
             ['创建工作项', '点击「新建」填写标题、描述和负责人，创建需求或缺陷；创建完成后可在看板中查看。负责人列表和工作项类型由所选项目加载。'],
-            ['派发到工作区', '点击开放状态工作项上的「处理」，选择工作区后会启动会话并预填工作提示。插件会尝试将工作项流转到开发阶段；完成并推送后可使用 yunxiao_transition 更新状态。'],
+            ['派发到工作区', '点击开放状态工作项上的「处理」（看板行内或详情右上角），选择工作区后会启动会话并预填工作提示。插件会尝试将工作项流转到开发阶段；完成并推送后可使用 yunxiao_transition 更新状态。'],
             ['评论与提交关联', '详情内可直接发布 Markdown 评论；AI 侧使用 yunxiao_comment 将改动说明写入工作项评论，推送后可附带提交 SHA、标题和 Codeup 提交页 URL 关联提交。'],
             ['令牌与组织权限', '令牌需具备项目和工作项读取权限，否则无法读取看板数据。中心版需填写组织 ID；组织列表需要组织读取权限，没有该权限时可使用已填写的组织 ID，但无法浏览其他组织。创建、状态流转、评论等写入功能还需相应写权限。令牌只保存在 Host 侧，不会回显到看板。'],
             ['配置入口', '点击「设置」填写云效个人访问令牌、组织 ID、API 域名和版本。中心版通常需要组织 ID；Region 版组织 ID 留空，并按需填写组织 API 域名。'],
-          ].map(([title, text]) => h('section', { key: title, style: { padding: '12px 0', borderTop: '1px solid #eee9df' } },
-            h('div', { style: { fontWeight: 650, color: '#3f382e', marginBottom: 3 } }, title),
-            h('div', { style: { color: '#625b50' } }, text))),
-          h('div', { style: { fontSize: 11.5, color: '#a1937c', borderTop: '1px solid #eee9df', paddingTop: 12 } }, '具体可用功能取决于当前令牌的云效权限及所选工作区权限。')))
+          ].map(([title, text]) => h('section', { key: title, style: { padding: '12px 0', borderTop: '1px solid var(--m-line-soft)' } },
+            h('div', { style: { fontWeight: 650, color: 'var(--m-ink)', marginBottom: 3 } }, title),
+            h('div', { style: { color: 'var(--m-ink2)' } }, text))),
+          h('div', { style: { fontSize: 11.5, color: 'var(--m-muted)', borderTop: '1px solid var(--m-line-soft)', paddingTop: 12 } }, '具体可用功能取决于当前令牌的云效权限及所选工作区权限。')))
           : null,
-        createOpen ? h('div', { style: { position: 'fixed', inset: 0, zIndex: 66, background: 'rgba(35,30,22,.32)', display: 'grid', placeItems: 'center', padding: 24 }, onClick: () => setCreateOpen(false) },
-          h('div', { role: 'dialog', 'aria-modal': true, 'aria-labelledby': 'create-workitem-title', onClick: (event) => event.stopPropagation(), style: { width: 480, maxWidth: '94vw', background: '#fff', borderRadius: 14, padding: 20, boxShadow: '0 18px 50px rgba(50,40,25,.24)' } },
+        createOpen ? h('div', { style: { position: 'fixed', inset: 0, zIndex: 66, background: 'var(--m-scrim)', display: 'grid', placeItems: 'center', padding: 24 }, onClick: () => setCreateOpen(false) },
+          h('div', { role: 'dialog', 'aria-modal': true, 'aria-labelledby': 'create-workitem-title', onClick: (event) => event.stopPropagation(), style: { width: 480, maxWidth: '94vw', background: 'var(--m-bg)', borderRadius: 14, padding: 20, boxShadow: '0 18px 50px rgba(50,40,25,.24)' } },
             h('h2', { id: 'create-workitem-title', style: { margin: '0 0 14px', fontSize: 16 } }, category === 'Bug' ? '新建缺陷' : '新建需求'),
-            h('label', { style: { display: 'block', marginBottom: 12 } }, h('span', { style: { display: 'block', fontSize: 12, marginBottom: 4 } }, '工作项类型 *'), h('select', { required: true, value: createForm.workitemTypeId || '', disabled: typesLoading || !!typesError, onChange: (event) => setCreateForm((form) => ({ ...form, workitemTypeId: event.target.value })), style: { ...fieldStyle, width: '100%', boxSizing: 'border-box' } }, h('option', { value: '' }, typesLoading ? '类型加载中…' : typesError ? '类型加载失败' : '请选择类型'), workitemTypes.map((type) => h('option', { key: type.id, value: type.id }, type.name))), typesError ? h('span', { role: 'alert', style: { display: 'block', color: '#a3342b', fontSize: 12, marginTop: 4 } }, typesError) : null),
+            h('label', { style: { display: 'block', marginBottom: 12 } }, h('span', { style: { display: 'block', fontSize: 12, marginBottom: 4 } }, '工作项类型 *'), h('select', { required: true, value: createForm.workitemTypeId || '', disabled: typesLoading || !!typesError, onChange: (event) => setCreateForm((form) => ({ ...form, workitemTypeId: event.target.value })), style: { ...fieldStyle, width: '100%', boxSizing: 'border-box' } }, h('option', { value: '' }, typesLoading ? '类型加载中…' : typesError ? '类型加载失败' : '请选择类型'), workitemTypes.map((type) => h('option', { key: type.id, value: type.id }, type.name))), typesError ? h('span', { role: 'alert', style: { display: 'block', color: 'var(--m-err)', fontSize: 12, marginTop: 4 } }, typesError) : null),
             h('label', { style: { display: 'block', marginBottom: 12 } }, h('span', { style: { display: 'block', fontSize: 12, marginBottom: 4 } }, '负责人 *'), h('select', { required: true, value: createForm.assignedTo, onChange: (event) => setCreateForm((form) => ({ ...form, assignedTo: event.target.value })), style: { ...fieldStyle, width: '100%', boxSizing: 'border-box' } }, h('option', { value: '' }, members.length ? '请选择项目成员' : '暂无可选成员'), members.map((member) => h('option', { key: member.id, value: member.id }, member.name)))),
             h('label', { style: { display: 'block', marginBottom: 12 } }, h('span', { style: { display: 'block', fontSize: 12, marginBottom: 4 } }, '标题 *'), h('input', { autoFocus: true, value: createForm.subject, onChange: (event) => setCreateForm((form) => ({ ...form, subject: event.target.value })), style: { ...fieldStyle, width: '100%', boxSizing: 'border-box' } })),
             h('label', { style: { display: 'block', marginBottom: 12 } }, h('span', { style: { display: 'block', fontSize: 12, marginBottom: 4 } }, '描述'), h('textarea', { rows: 5, value: createForm.description, onChange: (event) => setCreateForm((form) => ({ ...form, description: event.target.value })), style: { ...fieldStyle, width: '100%', boxSizing: 'border-box', resize: 'vertical' } })),
-            createError ? h('div', { role: 'alert', style: { color: '#a3342b', fontSize: 12, marginBottom: 10 } }, createError) : null,
+            createError ? h('div', { role: 'alert', style: { color: 'var(--m-err)', fontSize: 12, marginBottom: 10 } }, createError) : null,
             h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: 8 } },
               h('button', { type: 'button', onClick: () => setCreateOpen(false), style: fieldStyle }, '取消'),
-              h('button', { type: 'button', onClick: submitCreate, disabled: creating || !createForm.subject.trim() || !createForm.assignedTo || !members.length || !createForm.workitemTypeId || typesLoading || !!typesError, style: { ...fieldStyle, background: '#3f382e', color: '#fff', opacity: creating || !createForm.subject.trim() || !createForm.assignedTo || !members.length || !createForm.workitemTypeId || typesLoading || !!typesError ? .55 : 1 } }, creating ? '创建中…' : '创建')))) : null,
+              h('button', { type: 'button', onClick: submitCreate, disabled: creating || !createForm.subject.trim() || !createForm.assignedTo || !members.length || !createForm.workitemTypeId || typesLoading || !!typesError, style: { ...fieldStyle, background: 'var(--m-primary)', color: 'var(--m-primary-ink)', opacity: creating || !createForm.subject.trim() || !createForm.assignedTo || !members.length || !createForm.workitemTypeId || typesLoading || !!typesError ? .55 : 1 } }, creating ? '创建中…' : '创建')))) : null,
         settings ? h(Settings, { initial: settings, orgs, onSave: saveSettings, onClose: () => setSettings(null) }) : null,
         detail ? h(Detail, {
           serial: detail.serial,
@@ -1381,15 +1683,19 @@ window.__ModuleLoader__.load({
           commentsError: detail.commentsError,
           refreshError: detail.refreshError,
           orgId,
+          workspaces,
+          canProcess: detail.detail ? OPEN_STATUSES.has(detail.detail.status) : false,
           onClose: closeDetail,
           onPostComment: postComment,
           onSave: saveDetail,
+          onMoveStatus: moveFromDetail,
+          onProcessWorkspace: processFromDetail,
         }) : null)
     }
 
     const fieldStyle = {
-      border: '1px solid #e6e2d9', background: '#fff', borderRadius: 7,
-      padding: '5px 9px', fontSize: 12.5, color: '#3f382e', outline: 'none',
+      border: '1px solid var(--m-line)', background: 'var(--m-soft)', borderRadius: 7,
+      padding: '5px 9px', fontSize: 12.5, color: 'var(--m-ink)', outline: 'none',
     }
 
     return {
