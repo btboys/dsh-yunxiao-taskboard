@@ -966,14 +966,14 @@ window.__ModuleLoader__.load({
 .yx-note{display:grid;place-items:center;gap:6px;padding:44px 20px;color:var(--muted);font-size:13px}
 .yx-group{flex:1;min-height:0;display:flex;flex-direction:column}
 .yx-group-label{font-size:12px;font-weight:600;color:var(--muted);padding:10px 20px 0}
-.yx-board{flex:1;min-height:0;display:flex;align-items:stretch;overflow:auto;padding:0 20px;scrollbar-gutter:stable}
+.yx-board{flex:1;min-height:0;display:flex;align-items:stretch;overflow-x:auto;overflow-y:hidden;padding:0 20px;scrollbar-gutter:stable}
 .yx-col{flex:1 1 0;min-width:${COLUMN_MIN_WIDTH}px;display:flex;flex-direction:column;min-height:0}
 .yx-col + .yx-col{border-left:1px solid var(--line)}
 .yx-head{flex:none;display:flex;align-items:center;gap:7px;padding:11px 14px 9px;border-bottom:1px solid var(--line)}
 .yx-dot{width:6px;height:6px;border-radius:50%;flex:none}
 .yx-name{font-size:13px;font-weight:650;letter-spacing:.01em;white-space:nowrap;min-width:0;overflow:hidden;text-overflow:ellipsis}
 .yx-count{margin-left:auto;font-size:13px;font-weight:600;color:var(--ink2);font-variant-numeric:tabular-nums;white-space:nowrap;padding-left:8px}
-.yx-rows{padding-bottom:28px}
+.yx-rows{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;padding-bottom:28px}
 .yx-row{position:relative;padding:9px 14px 10px;border-bottom:1px solid var(--line-soft);cursor:grab}
 .yx-row:hover{background:var(--hover)}
 .yx-r1{display:flex;align-items:baseline;justify-content:space-between;gap:8px;white-space:nowrap}
@@ -1016,13 +1016,13 @@ window.__ModuleLoader__.load({
   .yx-more{display:inline-flex;align-items:center;border:1px solid var(--line);background:var(--ctl);border-radius:5px;padding:7px 12px;font:inherit;font-size:13px;color:var(--ctl-ink);cursor:pointer;flex:none}
   .yx-notice{padding:7px 12px}
   .yx-group-label{padding:8px 12px 0}
-  .yx-board{flex-direction:column;padding:0}
+  .yx-board{flex-direction:column;padding:0;overflow-x:hidden;overflow-y:auto}
   .yx-col{flex:none;min-width:0}
   .yx-col + .yx-col{border-left:0;border-top:1px solid var(--line)}
   .yx-head{padding:9px 12px 8px}
   .yx-row{padding:10px 12px}
   .yx-title{font-size:15px}
-  .yx-rows{padding-bottom:14px}
+  .yx-rows{flex:none;overflow:visible;padding-bottom:14px}
 }
 `
 
