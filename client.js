@@ -58,14 +58,30 @@ window.__ModuleLoader__.load({
       return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
     }
 
-    function emptyText(error, columns, q) {
+    function emptyText(error, columns, q, assignee) {
       const message = error?.message || ''
       if (message.includes('令牌')) return '未配置云效令牌，请在插件设置里填写'
       if (message.includes('组织 ID')) return '未配置组织 ID，请在插件设置里填写'
       if (error) return message
       if (!columns) return ''
       if (columns.reduce((n, col) => n + col.cards.length, 0)) return ''
-      return q ? '没有匹配的工作项' : '这里还没有工作项'
+      if (q) return '没有匹配的工作项'
+      if (assignee) return '该负责人下暂无工作项'
+      return '这里还没有工作项'
+    }
+
+    // 负责人下拉用用户 ID 作值：云效的负责人条件只认 ID，传姓名会匹配 0 条
+    function mergePeople(known, columns) {
+      const next = Array.isArray(known) ? known.slice() : []
+      const seen = new Set(next.map((person) => person.id))
+      for (const col of columns || []) {
+        for (const card of col.cards || []) {
+          if (!card.assigneeId || seen.has(card.assigneeId)) continue
+          seen.add(card.assigneeId)
+          next.push({ id: card.assigneeId, name: card.assignee || card.assigneeId })
+        }
+      }
+      return next
     }
 
     // 版本文案优先级：升级完成 > 已升级待重启 > 有新版 > 当前版本
@@ -1072,6 +1088,7 @@ window.__ModuleLoader__.load({
       const [priority, setPriority] = useState('')
       const [tick, setTick] = useState(0)
       const [assignee, setAssignee] = useState('')
+      const [people, setPeople] = useState([])
       const [columns, setColumns] = useState(null)
       const [error, setError] = useState(null)
       const [loading, setLoading] = useState(false)
@@ -1095,6 +1112,8 @@ window.__ModuleLoader__.load({
       const [typesError, setTypesError] = useState('')
       const typesRequestId = useRef(0)
       const detailRequestId = useRef(0)
+      // 记录负责人下拉缓存属于哪个项目；选项列表本身只有 people 这一份 state
+      const peopleSpace = useRef('')
       const [creating, setCreating] = useState(false)
       const [createError, setCreateError] = useState('')
       const [createResult, setCreateResult] = useState('')
@@ -1154,18 +1173,33 @@ window.__ModuleLoader__.load({
         if (!spaceId) return
         let stop = false
         setLoading(true)
-        rpc('board', { spaceId, category, q, priority, orgId }).then((board) => {
+        rpc('board', { spaceId, category, q, priority, assignee, orgId }).then((board) => {
           if (stop) return
-          setColumns(board.columns)
+          applyBoard(board, spaceId)
           setError(null)
         }).catch((err) => {
           if (!stop) setError(err)
         }).finally(() => { if (!stop) setLoading(false) })
         return () => { stop = true }
-      }, [spaceId, category, q, priority, tick, orgs.organizationId])
+      }, [spaceId, category, q, priority, assignee, tick, orgs.organizationId])
+
+      // 看板数据的唯一写入口：写列 + 按项目累积负责人下拉选项（筛选后列表不能缩水）
+      function applyBoard(board, boardSpaceId) {
+        setColumns(board.columns)
+        setPeople((known) => mergePeople(peopleSpace.current === boardSpaceId ? known : [], board.columns))
+        peopleSpace.current = boardSpaceId
+      }
+
+      // 负责人 userId 是项目维度的，换项目/组织/重建连接都要连筛选和选项一起清掉
+      function resetAssigneeFilter() {
+        setAssignee('')
+        peopleSpace.current = ''
+        setPeople([])
+      }
 
       function chooseSpace(id) {
         localStorage.setItem(SPACE_KEY, id)
+        resetAssigneeFilter()
         setSpaceId(id)
       }
 
@@ -1231,6 +1265,7 @@ window.__ModuleLoader__.load({
         if (!id || id === orgs.organizationId) return
         setLoading(true)
         setError(null)
+        resetAssigneeFilter()
         try {
           await rpc('saveSettings', { organizationId: id })
           setOrgs((current) => ({ ...current, organizationId: id }))
@@ -1295,8 +1330,8 @@ window.__ModuleLoader__.load({
         try {
           // 云效搜索索引有 1–2 秒延迟，等它追平再拉看板，否则会立刻看到旧状态
           await new Promise((resolve) => setTimeout(resolve, 1500))
-          const board = await rpc('board', { spaceId, category, q, priority, orgId })
-          setColumns(board.columns)
+          const board = await rpc('board', { spaceId, category, q, priority, assignee, orgId })
+          applyBoard(board, spaceId)
         } finally {
           setLoading(false)
         }
@@ -1428,8 +1463,8 @@ window.__ModuleLoader__.load({
           throw new Error(`状态未改为${phaseLabel.start}：${err.message}`)
         }
         try {
-          const board = await rpc('board', { spaceId, category, q, priority, orgId })
-          setColumns(board.columns)
+          const board = await rpc('board', { spaceId, category, q, priority, assignee, orgId })
+          applyBoard(board, spaceId)
         } catch {
           // 看板刷新失败不影响已经启动的会话
         }
@@ -1478,6 +1513,7 @@ window.__ModuleLoader__.load({
         setLoading(true)
         setError(null)
         setColumns(null)
+        resetAssigneeFilter()
         setSpaceId('')
         try {
           const data = await rpc('organizations')
@@ -1491,8 +1527,9 @@ window.__ModuleLoader__.load({
             return
           }
           setSpaceId(next)
-          const board = await rpc('board', { spaceId: next, category, q, priority, orgId: activeOrg })
-          setColumns(board.columns)
+          // 本闭包里的 assignee 仍是旧值，重建后必须按无负责人筛选拉取
+          const board = await rpc('board', { spaceId: next, category, q, priority, assignee: '', orgId: activeOrg })
+          applyBoard(board, next)
           setError(board.columns?.length ? null : new Error('这个项目下没有可访问的工作项'))
         } catch (err) {
           setError(err)
@@ -1501,8 +1538,7 @@ window.__ModuleLoader__.load({
         }
       }
 
-      const note = emptyText(error, columns, q)
-      const people = [...new Set((columns || []).flatMap((col) => col.cards.map((card) => card.assignee)).filter(Boolean))]
+      const note = emptyText(error, columns, q, assignee)
       const groups = []
       for (const col of columns || []) {
         let group = groups.find((row) => row.category === col.category)
@@ -1557,7 +1593,7 @@ window.__ModuleLoader__.load({
             onChange: (event) => setAssignee(event.target.value),
           },
             h('option', { value: '' }, '全部负责人'),
-            people.map((name) => h('option', { key: name, value: name }, name))),
+            people.map((person) => h('option', { key: person.id, value: person.id }, person.name))),
           h('div', { className: 'yx-actions' },
           h('span', { className: 'yx-total yx-i-total' }, `${totalCount} 项`),
           h('button', {
@@ -1578,7 +1614,7 @@ window.__ModuleLoader__.load({
           groups.length > 1 ? h('div', { className: 'yx-group-label' }, group.category === 'Bug' ? '缺陷' : '需求') : null,
           h('div', { className: 'yx-board' },
             group.columns.map((col) => {
-              const visible = col.cards.filter((card) => !assignee || card.assignee === assignee)
+              // 负责人筛选已下推到云效查询，col.total 和 col.cards 就是筛选后的结果
               const color = STATUS_COLORS[col.label] || '#8a7f6b'
               const dropping = dropTarget === col.id && dragging !== null
               return h('section', {
@@ -1608,8 +1644,8 @@ window.__ModuleLoader__.load({
                   h('span', { className: 'yx-name' }, col.label),
                   h('span', { className: 'yx-count' }, col.total)),
                 h('div', { className: 'yx-rows' },
-                  visible.length
-                  ? visible.map((card) => h(Card, {
+                  col.cards.length
+                  ? col.cards.map((card) => h(Card, {
                     key: card.id,
                     card,
                     statuses: open[card.id],
@@ -1661,7 +1697,7 @@ window.__ModuleLoader__.load({
                 onChange: (event) => setAssignee(event.target.value),
               },
                 h('option', { value: '' }, '全部负责人'),
-                people.map((name) => h('option', { key: name, value: name }, name)))),
+                people.map((person) => h('option', { key: person.id, value: person.id }, person.name)))),
             h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 12, color: 'var(--m-muted)' } },
               h('span', null, '插件版本'),
               h(VersionBadge, { info: versionInfo, state: upgradeState, onUpgrade: upgradePlugin })),
@@ -1744,7 +1780,7 @@ window.__ModuleLoader__.load({
         }, Board))
       },
       // 纯函数单元测试入口；浏览器加载时由 module loader 忽略
-      __test: { isHtml, hasRichMedia, editPatch, markdownToHtml, commentKind },
+      __test: { isHtml, hasRichMedia, editPatch, markdownToHtml, commentKind, mergePeople, emptyText },
     }
   },
 })

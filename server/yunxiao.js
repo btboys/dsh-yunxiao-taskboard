@@ -1,5 +1,5 @@
 import { resolveConnection } from './config.js'
-import { cardOf, descriptionHtml, detailOf, matchStatus, repoIdOf, searchBody, statusForPhase } from './board.js'
+import { cardOf, descriptionHtml, detailOf, matchStatus, repoIdOf, searchBody, statusForPhase, trimParam } from './board.js'
 
 // 组织列表挂在 platform 根下，不在某个组织的 projex 路径里；借用 region 连接只为拿令牌和域名，无需组织 ID
 export async function listOrganizations(config = {}, { fetch, env } = {}) {
@@ -201,14 +201,17 @@ export function createClient(config, { fetch, env } = {}) {
       const { json } = await request(connection.projectsSearch, { method: 'POST', body: { page: 1, perPage: 50 } })
       return json.map((p) => ({ id: p.id, name: p.name, code: p.customCode }))
     },
-    board: async ({ spaceId, category = 'Req', q, priority }) => {
+    board: async ({ spaceId, category = 'Req', q, priority, assignee }) => {
       const categories = category === 'All' ? ['Req', 'Bug'] : [category]
-      const text = typeof q === 'string' ? q.trim() : ''
+      const text = trimParam(q)
       if (/^[A-Za-z]+-\d+$/.test(text)) {
         let item = null
         try {
           item = (await request(connection.workitem(await resolveId(text)))).json
         } catch {}
+        // 编号直达走的是详情接口，负责人只能在这比对
+        const owner = trimParam(assignee)
+        if (owner && item?.assignedTo?.id !== owner) item = null
         const columns = []
         for (const cat of categories) {
           for (const status of await statusesFor(spaceId, cat)) {
@@ -221,15 +224,15 @@ export function createClient(config, { fetch, env } = {}) {
       const columns = []
       for (const cat of categories) {
         const statuses = await statusesFor(spaceId, cat)
-        const loaded = await Promise.all(statuses.map((status) => loadColumn({ spaceId, category: cat, q, priority }, status)))
+        const loaded = await Promise.all(statuses.map((status) => loadColumn({ spaceId, category: cat, q, priority, assignee }, status)))
         columns.push(...loaded)
       }
       return { columns }
     },
-    column: async ({ spaceId, category, status, page = 1, q, priority }) => {
+    column: async ({ spaceId, category, status, page = 1, q, priority, assignee }) => {
       const hit = (await statusesFor(spaceId, category)).find((candidate) => candidate.id === status || candidate.name === status)
       if (!hit) throw new Error(`未知状态 ${status}`)
-      return loadColumn({ spaceId, category, q, priority }, hit, page)
+      return loadColumn({ spaceId, category, q, priority, assignee }, hit, page)
     },
     detail: async (id) => {
       const wid = await resolveId(id)

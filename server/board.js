@@ -10,14 +10,22 @@ function condition(fieldIdentifier, value, className, format) {
   return { fieldIdentifier, operator: 'CONTAINS', value, toValue: null, className, format }
 }
 
-export function searchBody({ spaceId, category, status, q, priority, page = 1, perPage = 50 }) {
+// 过滤参数只在这一处归一化，上游一律原样下传
+export function trimParam(value) {
+  return typeof value === 'string' ? value.trim() : ''
+}
+
+export function searchBody({ spaceId, category, status, q, priority, assignee, page = 1, perPage = 50 }) {
   // yunxiao ANDs conditions inside one group and ORs across groups, so every filter shares one group
   const group = []
   if (status) group.push(condition('status', [status], 'status', 'list'))
-  const text = typeof q === 'string' ? q.trim() : ''
+  const text = trimParam(q)
   if (text) group.push(condition('subject', text, 'string', 'input'))
   const level = PRIORITIES.find((candidate) => candidate.id === priority || candidate.label === priority)
   if (level) group.push(condition('priority', [level.identifier], 'list', 'list'))
+  // 负责人条件只认用户 ID：传姓名云效会按 0 条处理
+  const owner = trimParam(assignee)
+  if (owner) group.push(condition('assignedTo', [owner], 'user', 'list'))
   return {
     spaceId,
     category,
@@ -90,6 +98,7 @@ export function cardOf(item) {
     status: item.status?.name ?? '',
     statusId: item.status?.id ?? '',
     assignee: item.assignedTo?.name ?? '',
+    assigneeId: item.assignedTo?.id ?? '',
     priority: priorityOf(item),
     type: item.workitemType?.name ?? '',
     category: item.categoryId,

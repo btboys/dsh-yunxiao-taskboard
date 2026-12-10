@@ -16,7 +16,7 @@ const exported = captured.factory((name) => {
   if (name === 'react') return stubReact
   throw new Error(`unexpected module: ${name}`)
 })
-const { isHtml, hasRichMedia, editPatch, markdownToHtml, commentKind } = exported.__test
+const { isHtml, hasRichMedia, editPatch, markdownToHtml, commentKind, mergePeople, emptyText } = exported.__test
 
 test('client edit patch only submits changed fields', () => {
   const detail = { subject: '旧标题', description: '旧描述' }
@@ -41,6 +41,25 @@ test('markdown renderer escapes html and keeps lists, bold and links', () => {
   const html = markdownToHtml('- **加粗** <script>alert(1)</script>\n\n[链接](https://example.com)')
   assert.match(html, /<ul><li><strong>加粗<\/strong> &lt;script&gt;alert\(1\)&lt;\/script&gt;<\/li><\/ul>/)
   assert.match(html, /<p><a href="https:\/\/example\.com">链接<\/a><\/p>/)
+})
+
+test('client builds the assignee filter from user ids', () => {
+  const columns = [
+    { cards: [{ assignee: '梁鑫焱', assigneeId: 'u1' }, { assignee: '张三', assigneeId: 'u2' }] },
+    { cards: [{ assignee: '梁鑫焱', assigneeId: 'u1' }, { assignee: '未分配', assigneeId: '' }] },
+  ]
+  assert.deepEqual(mergePeople([{ id: 'u3', name: '李四' }], columns), [
+    { id: 'u3', name: '李四' },
+    { id: 'u1', name: '梁鑫焱' },
+    { id: 'u2', name: '张三' },
+  ])
+  assert.deepEqual(mergePeople(undefined, columns), [{ id: 'u1', name: '梁鑫焱' }, { id: 'u2', name: '张三' }])
+})
+
+test('filtered empty board explains the assignee filter', () => {
+  assert.equal(emptyText(null, [{ cards: [] }], '', 'u1'), '该负责人下暂无工作项')
+  assert.equal(emptyText(null, [{ cards: [] }], 'EVXU-1', ''), '没有匹配的工作项')
+  assert.equal(emptyText(null, [{ cards: [] }], '', ''), '这里还没有工作项')
 })
 
 test('comment renderer prefers contentFormat and falls back to content sniffing', () => {

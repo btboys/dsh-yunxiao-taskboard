@@ -181,6 +181,35 @@ test('board builds one column per workflow status', async () => {
   assert.equal(board.columns[0].cards[0].serialNumber, 'EVXU-1')
 })
 
+test('board pushes the assignee filter into every column search', async () => {
+  const { fetch, calls } = fakeFetch([
+    { match: '/workflow', json: { statuses: [{ id: '100005', name: '待处理' }, { id: '142838', name: '开发中' }] } },
+    { match: 'workitems:search', json: [{ id: 'a', serialNumber: 'EVXU-1', subject: 't', status: { name: '待处理', id: '100005' }, categoryId: 'Req' }] },
+  ])
+  const client = createClient({ token: 't', organizationId: 'o' }, { fetch, env: {} })
+  // 传原样（含空格）也只在 searchBody 归一化一次
+  await client.board({ spaceId: 's', category: 'Req', assignee: ' u1 ' })
+  const owners = calls
+    .filter((call) => call.body?.conditions)
+    .map((call) => JSON.parse(call.body.conditions).conditionGroups[0].find((entry) => entry.fieldIdentifier === 'assignedTo')?.value[0])
+  assert.deepEqual(owners, ['u1', 'u1'])
+})
+
+test('serial number search respects the assignee filter', async () => {
+  const { fetch } = fakeFetch([
+    { match: 'projects:search', json: [{ id: 'p1', name: 'A' }] },
+    { match: 'workitems:search', json: [{ id: 'wid', serialNumber: 'EVXU-1095', subject: 'x', categoryId: 'Req', status: { name: '待处理', id: '100005' }, assignedTo: { id: 'u2', name: '梁鑫焱' } }] },
+    { match: '/workflow', json: { statuses: [{ id: '100005', name: '待处理' }] } },
+    { match: '/workitems/wid', json: { id: 'wid', serialNumber: 'EVXU-1095', subject: 'x', categoryId: 'Req', status: { name: '待处理', id: '100005' }, assignedTo: { id: 'u2', name: '梁鑫焱' } } },
+  ])
+  const client = createClient({ token: 't', organizationId: 'o' }, { fetch, env: {} })
+  const other = await client.board({ spaceId: 's', category: 'Req', q: 'EVXU-1095', assignee: 'u1' })
+  assert.deepEqual(other.columns.map((col) => col.total), [0])
+  const owned = await client.board({ spaceId: 's', category: 'Req', q: 'EVXU-1095', assignee: 'u2' })
+  assert.deepEqual(owned.columns.map((col) => col.total), [1])
+  assert.equal(owned.columns[0].cards[0].assigneeId, 'u2')
+})
+
 test('serial lookup returns the project whose serialNumber matches exactly', async () => {
   const { fetch, calls } = fakeFetch([
     { match: 'projects:search', json: [{ id: 'p1', name: 'A' }, { id: 'p2', name: 'B' }] },
@@ -346,6 +375,22 @@ test('card carries the priority custom field', () => {
   })
   assert.equal(card.priority, '紧急')
   assert.equal(cardOf({ id: 'y', customFieldValues: [] }).priority, '')
+})
+
+test('card carries the assignee user id used by the filter', () => {
+  const card = cardOf({ id: 'x', assignedTo: { id: 'u9', name: '梁鑫焱' } })
+  assert.equal(card.assignee, '梁鑫焱')
+  assert.equal(card.assigneeId, 'u9')
+  assert.equal(cardOf({ id: 'y' }).assigneeId, '')
+})
+
+test('assignee filter adds a user condition and skips blank values', () => {
+  const group = JSON.parse(searchBody({ spaceId: 's', category: 'Req', assignee: ' u1 ' }).conditions).conditionGroups[0]
+  const condition = group.find((entry) => entry.fieldIdentifier === 'assignedTo')
+  assert.deepEqual(condition.value, ['u1'])
+  assert.equal(condition.className, 'user')
+  assert.equal(condition.format, 'list')
+  assert.equal(searchBody({ spaceId: 's', category: 'Req', assignee: '  ' }).conditions.includes('assignedTo'), false)
 })
 
 test('priority filter adds a list condition on the standard field', () => {

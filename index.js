@@ -308,6 +308,7 @@ export function apply(ctx, config) {
       workitemTypeId: { type: 'string', description: 'Explicit selected type identifier from yunxiao_workitem_types' },
       q: { type: 'string' },
       priority: { type: 'string', enum: ['urgent', 'high', 'medium', 'low'] },
+      assignee: { type: 'string', description: 'Filter board by assignee userId; yunxiao matches the id only, never a name' },
       id: { type: 'string', description: 'Work item id or serial number such as EVXU-1095' },
     },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
@@ -318,7 +319,7 @@ export function apply(ctx, config) {
       if (args.action === 'create') return methods.createWorkitem(args)
       if (args.action === 'detail') return methods.detail({ id: args.id, orgId: args.orgId })
       if (args.action === 'transitions') return { statuses: await methods.transitions({ id: args.id, orgId: args.orgId }) }
-      return methods.board({ spaceId: args.spaceId, category: args.category ?? 'Req', q: args.q, priority: args.priority, orgId: args.orgId })
+      return methods.board({ spaceId: args.spaceId, category: args.category ?? 'Req', q: args.q, priority: args.priority, assignee: args.assignee, orgId: args.orgId })
     },
   }))
 
