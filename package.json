@@ -1,13 +1,16 @@
 {
   "name": "dsh-yunxiao-taskboard",
-  "version": "1.9.0",
-  "description": "DeepSeek Harness plugin: Aliyun Yunxiao requirements and defects kanban by status, with detail drawer, comment feed and posting, work item editing, image preview, one-click session dispatch, Req/Bug creation, and native tools for status transitions, work item creation, project member lookup, change-log comments and Codeup commit linking.",
+  "version": "1.10.0",
+  "description": "DeepSeek Harness plugin: Aliyun Yunxiao kanban for requirements and defects, OAuth 2.0 web login with PAT fallback, Flow pipeline viewing and runs, work item editing/comments, one-click session dispatch, and native tools for work items, comments, commits and pipelines.",
   "keywords": [
     "deepseek-harness",
     "dsh",
     "dsh-plugin",
     "cordis",
     "yunxiao",
+    "oauth",
+    "pipeline",
+    "flow",
     "aliyun",
     "kanban",
     "workitem"
@@ -39,6 +42,10 @@
     "locale",
     "icon.svg",
     "README.md",
+    "docs/oauth-login.md",
+    "docs/oauth-probe.md",
+    "docs/pipelines.md",
+    "docs/images",
     "LICENSE"
   ],
   "scripts": {
