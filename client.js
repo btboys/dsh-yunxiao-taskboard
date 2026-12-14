@@ -23,6 +23,16 @@ window.__ModuleLoader__.load({
     }
     const PRIORITY_COLORS = { 紧急: '#bd5f4e', 高: '#c98d4a', 中: '#5e7fa6', 低: '#b0a894' }
     const PRIORITIES = [{ id: 'urgent', label: '紧急' }, { id: 'high', label: '高' }, { id: 'medium', label: '中' }, { id: 'low', label: '低' }]
+    const OAUTH_SCOPE_PRODUCTS = {
+      app_stack: '应用交付',
+      assistanx: '云效 AI 助手',
+      base: '组织管理',
+      codeup: '代码管理',
+      flow: '流水线',
+      packages: '制品仓库',
+      projex: '项目协作',
+      test_hub: '测试管理',
+    }
     // 只有还没进入流程的状态才给「处理」入口
     const OPEN_STATUSES = new Set(['待处理', '待确认', '再次打开'])
     // 列宽下限：再窄卡片标题就会一字一行，宁可横向滚动
@@ -50,7 +60,12 @@ window.__ModuleLoader__.load({
         const detail = text.trim().slice(0, 160)
         throw new Error(`服务器返回了非 JSON 响应 (HTTP ${response.status})${detail ? `：${detail}` : ''}`)
       }
-      if (!payload.ok) throw new Error(payload.error || '请求失败')
+      if (!payload.ok) {
+        const error = new Error(payload.error || '请求失败')
+        if (payload.status != null) error.status = payload.status
+        if (payload.errorCode) error.errorCode = payload.errorCode
+        throw error
+      }
       return payload.value
     }
 
@@ -69,7 +84,7 @@ window.__ModuleLoader__.load({
 
     function emptyText(error, columns, q, assignee) {
       const message = error?.message || ''
-      if (message.includes('令牌')) return '未配置云效令牌，请在插件设置里填写'
+      if (message.includes('令牌')) return '未配置云效令牌，请在插件设置里登录云效账号或填写令牌'
       if (message.includes('组织 ID')) return '未配置组织 ID，请在插件设置里填写'
       if (error) return message
       if (!columns) return ''
@@ -77,6 +92,61 @@ window.__ModuleLoader__.load({
       if (q) return '没有匹配的工作项'
       if (assignee) return '该负责人下暂无工作项'
       return '这里还没有工作项'
+    }
+
+    function oauthSummary(status) {
+      if (!status) return ''
+      if (status.pending) return '等待浏览器完成授权'
+      if (status.connected && !status.matchesBaseUrl) return '授权属于其他站点，请在当前站点重新登录'
+      if (status.connected && status.needsReauth) return '授权已失效，请重新登录'
+      if (status.connected && status.usable) return '已通过云效账号登录'
+      if (status.connected) return '授权不可用，请重新登录'
+      return '尚未登录云效账号'
+    }
+
+    function oauthScopeText(scope) {
+      const parts = String(scope ?? '').trim().split(/\s+/).filter(Boolean)
+      if (!parts.length) return '由云效账号权限决定'
+      return parts.map((part) => {
+        const split = part.indexOf(':')
+        if (split < 0) return part
+        const product = part.slice(0, split)
+        const access = part.slice(split + 1)
+        const name = OAUTH_SCOPE_PRODUCTS[product] || product
+        const level = access === 'read' ? '只读' : access === 'read_write' ? '读写' : access
+        return `${name}（${level}）`
+      }).join('、')
+    }
+
+    const FLOW_STATUS_LABELS = {
+      SUCCESS: '成功', FAIL: '失败', RUNNING: '运行中', WAITING: '等待中',
+      CANCELED: '已取消', CANCELLED: '已取消', SKIPPED: '已跳过',
+    }
+    const FLOW_TRIGGER_LABELS = {
+      1: '人工触发', 2: '定时触发', 3: '代码提交触发', 5: '流水线触发', 6: 'Webhook 触发',
+    }
+
+    function flowStatusLabel(status) {
+      const key = String(status || '').trim().toUpperCase()
+      return FLOW_STATUS_LABELS[key] || status || '未知'
+    }
+
+    function flowTriggerLabel(mode) {
+      if (mode === undefined || mode === null || mode === '') return '未知'
+      return FLOW_TRIGGER_LABELS[Number(mode)] || `模式 ${mode}`
+    }
+
+    function flowRunActive(run) {
+      const status = String(run?.status || '').trim().toUpperCase()
+      return status === 'RUNNING' || status === 'WAITING'
+    }
+
+    function formatDuration(ms) {
+      if (!Number.isFinite(ms) || ms < 0) return ''
+      const seconds = Math.round(ms / 1000)
+      if (seconds < 60) return `${seconds} 秒`
+      const minutes = Math.floor(seconds / 60)
+      return `${minutes} 分 ${seconds % 60} 秒`
     }
 
     // 负责人下拉用用户 ID 作值：云效的负责人条件只认 ID，传姓名会匹配 0 条
@@ -844,7 +914,7 @@ window.__ModuleLoader__.load({
           }, '×')) : null)
     }
 
-    function Settings({ initial, orgs, onSave, onClose }) {
+    function Settings({ initial, orgs, onSave, onClose, onAuthChanged }) {
       const [form, setForm] = useState({
         token: '',
         organizationId: initial.organizationId || '',
@@ -854,7 +924,58 @@ window.__ModuleLoader__.load({
       const [saving, setSaving] = useState(false)
       const [error, setError] = useState(null)
       const [showPermissions, setShowPermissions] = useState(false)
+      const [oauth, setOAuth] = useState(null)
+      const [oauthBusy, setOAuthBusy] = useState(false)
+      const [oauthError, setOAuthError] = useState('')
+      const [oauthNotice, setOAuthNotice] = useState('')
+      const onAuthChangedRef = useRef(onAuthChanged)
       const inputStyle = { width: '100%', boxSizing: 'border-box', border: '1px solid var(--m-line)', background: 'var(--m-soft)', color: 'var(--m-ink)', borderRadius: 7, padding: '7px 10px', fontSize: 13, outline: 'none' }
+
+      useEffect(() => { onAuthChangedRef.current = onAuthChanged }, [onAuthChanged])
+
+      useEffect(() => {
+        let stop = false
+        rpc('oauthStatus').then((data) => {
+          if (!stop) setOAuth(data)
+        }).catch((err) => {
+          if (!stop) setOAuthError(err.message)
+        })
+        return () => { stop = true }
+      }, [])
+
+      // 浏览器授权在 Host 侧完成；这里只轮询脱敏状态，令牌不会进入页面。
+      useEffect(() => {
+        if (!oauth?.pending) return undefined
+        let stop = false
+        let timer = null
+        async function poll() {
+          try {
+            const data = await rpc('oauthStatus')
+            if (stop) return
+            setOAuth(data)
+            if (!data.pending) {
+              if (data.lastError) setOAuthError(data.lastError)
+              else setOAuthError('')
+              if (data.connected && data.usable) {
+                setOAuthNotice('登录成功，正在刷新看板…')
+                const failure = await onAuthChangedRef.current?.()
+                if (stop) return
+                if (failure) setOAuthError(failure.message || '看板刷新失败')
+                else setOAuthNotice('登录成功，看板已切换为云效账号授权。')
+              }
+              return
+            }
+          } catch (err) {
+            if (!stop) setOAuthError(err.message)
+          }
+          if (!stop) timer = setTimeout(poll, 1000)
+        }
+        timer = setTimeout(poll, 600)
+        return () => {
+          stop = true
+          if (timer) clearTimeout(timer)
+        }
+      }, [oauth?.pending?.startedAt])
 
       function field(key, label, extra) {
         return h('label', { style: { display: 'block', marginBottom: 12 } },
@@ -879,6 +1000,52 @@ window.__ModuleLoader__.load({
         }
       }
 
+      async function loginOAuth() {
+        setOAuthBusy(true)
+        setOAuthError('')
+        setOAuthNotice('')
+        try {
+          const result = await rpc('oauthLogin')
+          const data = await rpc('oauthStatus')
+          setOAuth(data)
+          if (!data.pending && data.connected && data.usable) {
+            const failure = await onAuthChangedRef.current?.()
+            if (failure) setOAuthError(failure.message || '看板刷新失败')
+            else setOAuthNotice('登录成功，看板已切换为云效账号授权。')
+          } else if (!result.opened) {
+            setOAuthError('未能自动打开浏览器，请点击“打开授权页面”继续。')
+          }
+        } catch (err) {
+          setOAuthError(err.message)
+        } finally {
+          setOAuthBusy(false)
+        }
+      }
+
+      async function logoutOAuth() {
+        setOAuthBusy(true)
+        setOAuthError('')
+        setOAuthNotice('')
+        try {
+          const data = await rpc('oauthLogout')
+          setOAuth(data)
+          setOAuthNotice('已退出云效账号；若已配置个人访问令牌，看板会继续使用令牌。')
+          const failure = await onAuthChangedRef.current?.()
+          if (failure) setOAuthError(failure.message || '看板刷新失败')
+        } catch (err) {
+          setOAuthError(err.message)
+        } finally {
+          setOAuthBusy(false)
+        }
+      }
+
+      const oauthCurrent = Boolean(oauth?.connected && oauth?.matchesBaseUrl)
+      const oauthPending = Boolean(oauth?.pending)
+      const oauthLoginUrl = oauth?.pending?.authorizeUrl || ''
+      const oauthButtonStyle = { border: 0, background: 'var(--m-primary)', color: 'var(--m-primary-ink)', borderRadius: 8, padding: '7px 14px', cursor: oauthBusy || oauthPending ? 'default' : 'pointer', fontSize: 13, opacity: oauthBusy || oauthPending ? 0.6 : 1 }
+      const oauthSecondaryStyle = { border: '1px solid var(--m-line)', background: 'var(--m-bg)', color: 'var(--m-ink2)', borderRadius: 8, padding: '6px 12px', cursor: oauthBusy ? 'default' : 'pointer', fontSize: 12.5 }
+      const authInfoStyle = { fontSize: 12, color: 'var(--m-muted)', lineHeight: 1.65, overflowWrap: 'anywhere' }
+
       return h('div', {
         style: { position: 'fixed', inset: 0, zIndex: 65, background: 'var(--m-scrim)', display: 'grid', placeItems: 'center', padding: 24 },
         onClick: onClose,
@@ -887,6 +1054,7 @@ window.__ModuleLoader__.load({
           onClick: (event) => event.stopPropagation(),
           style: {
             width: 460, maxWidth: '94vw', background: 'var(--m-bg)', borderRadius: 14, padding: 20,
+            maxHeight: '90vh', overflowY: 'auto', boxSizing: 'border-box',
             boxShadow: '0 18px 50px rgba(50,40,25,.24)',
             font: '14px/1.55 system-ui, -apple-system, "PingFang SC", sans-serif',
           },
@@ -898,6 +1066,55 @@ window.__ModuleLoader__.load({
               type: 'button', onClick: onClose, title: '关闭',
               style: { border: '1px solid var(--m-line)', background: 'var(--m-bg)', color: 'var(--m-muted)', borderRadius: 7, width: 28, height: 28, cursor: 'pointer', fontSize: 15 },
             }, '×')),
+          h('section', {
+            'aria-label': '云效账号登录',
+            style: { border: '1px solid var(--m-line)', background: 'var(--m-soft)', borderRadius: 10, padding: 12, marginBottom: 14 },
+          },
+            h('div', { style: { display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 10, marginBottom: 6 } },
+              h('div', { style: { fontSize: 13, fontWeight: 650 } }, '云效账号登录'),
+              h('div', { style: { fontSize: 12, color: oauthCurrent && oauth?.usable ? 'var(--m-ok)' : 'var(--m-muted)', textAlign: 'right' } },
+                oauth ? oauthSummary(oauth) : '正在读取授权状态…')),
+            oauthCurrent && !oauthPending ? h('div', { style: { ...authInfoStyle, marginBottom: 8 } },
+              h('div', null, `站点：${oauth.baseUrl || '—'}`),
+              h('div', { title: oauth.scope ? `原始 scope：${oauth.scope}` : '' }, `授权范围：${oauthScopeText(oauth.scope)}`),
+              h('div', null, oauth.expiresAt ? `访问令牌有效至 ${formatTime(oauth.expiresAt)}，到期自动刷新` : '访问令牌失效时自动刷新'),
+              oauth.refreshExpiresAt ? h('div', null, `刷新令牌有效至 ${formatTime(oauth.refreshExpiresAt)}`) : null,
+              !oauth.hasRefreshToken ? h('div', null, '云效未返回刷新令牌，访问令牌过期后需要重新登录。') : null) : null,
+            oauth?.connected && !oauth.matchesBaseUrl && !oauthPending
+              ? h('div', { style: { ...authInfoStyle, marginBottom: 8 } },
+                  `已保存的授权属于 ${oauth.baseUrl || '其他站点'}，当前配置站点是 ${oauth.expectedBaseUrl}。为避免把令牌发送到错误站点，当前不会使用这份授权。`)
+              : null,
+            !oauth && !oauthError ? h('div', { style: authInfoStyle }, '正在读取授权状态…') : null,
+            !oauth?.connected && !oauthPending && oauth
+              ? h('div', { style: { ...authInfoStyle, marginBottom: 8 } }, '在浏览器中确认云效授权后，插件会自动保存并刷新访问令牌。令牌只保存在 Host 侧凭据存储中。')
+              : null,
+            oauthPending ? h('div', { style: { ...authInfoStyle, marginBottom: 8 } },
+              h('div', null, '等待浏览器中确认云效授权（最长 5 分钟），完成后会自动刷新看板。'),
+              oauthLoginUrl ? h('a', {
+                href: oauthLoginUrl, target: '_blank', rel: 'noreferrer',
+                style: { color: 'var(--m-link)', fontWeight: 600 },
+              }, '如果浏览器没有打开，点此打开授权页面') : null) : null,
+            oauth?.lastError && !oauthError
+              ? h('div', { role: 'alert', style: { color: 'var(--m-warn)', background: 'var(--m-warn-bg)', border: '1px solid var(--m-warn-line)', borderRadius: 8, padding: '7px 10px', fontSize: 12.5, marginBottom: 8 } }, oauth.lastError)
+              : null,
+            oauthError
+              ? h('div', { role: 'alert', style: { color: 'var(--m-err)', background: 'var(--m-err-bg)', borderRadius: 8, padding: '7px 10px', fontSize: 12.5, marginBottom: 8 } }, oauthError)
+              : null,
+            oauthNotice ? h('div', { role: 'status', style: { color: 'var(--m-ok)', fontSize: 12.5, marginBottom: 8 } }, oauthNotice) : null,
+            !oauthPending ? h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', marginTop: 8 } },
+              h('button', {
+                type: 'button', onClick: loginOAuth, disabled: oauthBusy,
+                style: oauthButtonStyle,
+              }, oauthBusy ? '正在发起…' : oauthCurrent && oauth?.usable ? '重新授权' : oauth?.connected ? '重新登录' : '使用云效账号登录'),
+              oauth?.connected ? h('button', {
+                type: 'button', onClick: logoutOAuth, disabled: oauthBusy,
+                style: oauthSecondaryStyle,
+              }, '退出登录') : null) : null,
+            h('div', { style: { ...authInfoStyle, marginTop: 8, color: 'var(--m-warn)', fontWeight: 600 } },
+              '请确认授权账号在目标项目中拥有「项目协作」读写权限；OAuth 仅继承账号权限，不会自动授予读写权限。'),
+            h('div', { style: { ...authInfoStyle, marginTop: 6 } },
+              'OAuth 使用当前已保存的站点配置；不按 scope 缩小权限。中心版仍需正确填写组织 ID。')),
+          h('div', { style: { fontSize: 12, color: 'var(--m-muted)', margin: '0 0 8px' } }, '或使用个人访问令牌'),
           field('token', `令牌${initial.hasToken ? '（已配置，留空不修改）' : ''}`, { type: 'password', placeholder: 'x-yunxiao-token' }),
           h('button', {
             type: 'button', onClick: () => setShowPermissions(true),
@@ -911,8 +1128,9 @@ window.__ModuleLoader__.load({
             onClick: (event) => event.stopPropagation(),
             style: { width: 400, maxWidth: '94vw', background: 'var(--m-bg)', borderRadius: 12, padding: 20, boxShadow: '0 18px 50px rgba(50,40,25,.24)', font: '14px/1.65 system-ui, -apple-system, "PingFang SC", sans-serif' },
           },
-            h('div', { id: 'yunxiao-permissions-title', style: { fontSize: 15, fontWeight: 650, marginBottom: 10 } }, '运行令牌权限要求'),
+            h('div', { id: 'yunxiao-permissions-title', style: { fontSize: 15, fontWeight: 650, marginBottom: 10 } }, '运行权限要求'),
             h('div', { style: { color: 'var(--m-ink2)' } },
+              h('p', { style: { margin: '0 0 8px' } }, '使用云效账号登录前，请确认授权账号在目标项目中具有「项目协作」读写权限；OAuth 访问令牌继承该账号在云效中的角色，不能通过 scope 缩小或自动授予权限。'),
               h('p', { style: { margin: '0 0 8px' } }, '令牌必须具备项目和工作项的读取权限，否则插件无法读取并展示云效数据。中心版还需填写组织 ID。'),
               h('p', { style: { margin: '0 0 8px' } }, '组织列表需要组织读取权限；没有该权限时，可使用已填写的当前组织 ID，但无法浏览其他组织。'),
               h('p', { style: { margin: 0 } }, '如需创建工作项、流转状态或发表评论，还需具备相应的工作项写入权限；缺少写权限时这些操作会失败。')),
@@ -974,6 +1192,10 @@ window.__ModuleLoader__.load({
   --m-warn:#e0b070;--m-warn-bg:#3a2d18;--m-warn-line:#584328;--m-scrim:rgba(0,0,0,.58);
   color-scheme:dark;
 }
+.yx-tabbar{display:flex;align-items:flex-end;gap:2px;padding:0 20px;border-bottom:1px solid var(--line);flex:none}
+.yx-tab{position:relative;border:0;background:none;border-bottom:2px solid transparent;margin-bottom:-1px;padding:9px 14px 8px;font:inherit;font-size:13px;color:var(--muted);cursor:pointer;white-space:nowrap}
+.yx-tab:hover{color:var(--ink)}
+.yx-tab[aria-selected="true"]{color:var(--ink);font-weight:650;border-bottom-color:var(--primary)}
 .yx-bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px 10px;padding:11px 20px;border-bottom:1px solid var(--line);flex:none}
 .yx-h1{margin:0;font-size:15px;font-weight:650;letter-spacing:-.01em;white-space:nowrap}
 .yx-i-brand{display:flex;align-items:center;gap:8px;min-width:0}
@@ -1038,6 +1260,42 @@ window.__ModuleLoader__.load({
 .yx-sheet-actions{display:flex;gap:8px;margin-top:2px}
 .yx-sheet-actions .yx-btn{border:1px solid var(--line);background:var(--ctl);color:var(--ctl-ink);padding:8px 12px;font-size:13px;flex:1}
 .yx-sheet-panel .yx-new{width:100%;padding:10px;font-size:14px;margin-top:4px}
+.yx-flow-body{flex:1;min-height:0;display:flex}
+.yx-flow-side{width:264px;flex:none;box-sizing:border-box;border-right:1px solid var(--line);padding:12px;display:flex;flex-direction:column;gap:10px;min-height:0}
+.yx-flow-search{display:block;flex:none}
+.yx-flow-filter{padding-left:9px}
+.yx-flow-list{flex:1;min-height:0;overflow-y:auto;display:flex;flex-direction:column;gap:4px}
+.yx-flow-pipe{display:block;width:100%;box-sizing:border-box;text-align:left;border:1px solid transparent;background:none;color:var(--ink);border-radius:8px;padding:8px 10px;cursor:pointer;font:inherit}
+.yx-flow-pipe:hover{background:var(--hover)}
+.yx-flow-pipe[aria-pressed="true"]{background:var(--seg);border-color:var(--line)}
+.yx-flow-pipe-name{font-size:13px;font-weight:600;line-height:1.45;word-break:break-word}
+.yx-flow-pipe-meta{font-size:11.5px;color:var(--muted);margin-top:2px}
+.yx-flow-main{flex:1;min-width:0;min-height:0;overflow-y:auto;box-sizing:border-box;padding:16px 20px 24px}
+.yx-flow-head{display:flex;align-items:flex-start;gap:10px;margin-bottom:12px}
+.yx-flow-title{font-size:16px;font-weight:650;line-height:1.4;margin:0;min-width:0;word-break:break-word}
+.yx-flow-meta{font-size:12px;color:var(--m-muted);margin-top:3px}
+.yx-flow-runbox{border:1px solid var(--m-line);background:var(--m-soft);border-radius:10px;padding:12px;margin:10px 0 14px}
+.yx-flow-runbox textarea{width:100%;box-sizing:border-box;border:1px solid var(--m-line);background:var(--m-bg);color:var(--m-ink);border-radius:7px;padding:7px 9px;font:12px/1.5 ui-monospace,Menlo,monospace;resize:vertical;outline:none}
+.yx-flow-section{margin-top:16px;padding-top:14px;border-top:1px solid var(--line)}
+.yx-flow-section-title{display:flex;align-items:center;gap:8px;margin:0 0 9px;font-size:13px;font-weight:650;color:var(--ink)}
+.yx-flow-count{font-size:12px;color:var(--m-muted);font-weight:400}
+.yx-flow-runs{display:flex;flex-direction:column;gap:5px}
+.yx-flow-run{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;width:100%;box-sizing:border-box;text-align:left;border:1px solid var(--m-line-soft);background:var(--m-bg);color:var(--ink);border-radius:8px;padding:8px 10px;cursor:pointer;font:inherit}
+.yx-flow-run:hover{background:var(--hover)}
+.yx-flow-run[aria-pressed="true"]{border-color:var(--focus);background:var(--seg)}
+.yx-flow-run-id{font:600 12.5px/1.4 ui-monospace,Menlo,monospace}
+.yx-flow-run-meta{font-size:11.5px;color:var(--m-muted);margin-left:auto;text-align:right}
+.yx-fstatus{display:inline-flex;align-items:center;border-radius:999px;padding:1px 7px;font-size:11.5px;font-weight:600;line-height:1.6;background:var(--seg);color:var(--m-muted)}
+.yx-fstatus[data-status="SUCCESS"]{background:var(--ok-bg);color:var(--ok)}
+.yx-fstatus[data-status="FAIL"]{background:var(--err-bg);color:var(--err)}
+.yx-fstatus[data-status="RUNNING"],.yx-fstatus[data-status="WAITING"]{background:var(--m-warn-bg);color:var(--m-warn)}
+.yx-flow-detail{border:1px solid var(--m-line);border-radius:10px;padding:12px;background:var(--m-soft)}
+.yx-flow-stage{border-top:1px solid var(--m-line-soft);padding:9px 0 2px}
+.yx-flow-stage:first-child{border-top:0;padding-top:0}
+.yx-flow-stage-head{display:flex;align-items:center;gap:8px;font-size:12.5px;font-weight:600}
+.yx-flow-job{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;padding:5px 0 0 14px;font-size:12px;color:var(--m-ink2)}
+.yx-flow-job-meta{font-size:11.5px;color:var(--m-muted);margin-left:auto}
+.yx-flow-empty{color:var(--m-muted);font-size:12.5px;padding:12px 0}
 @media (hover:none){.yx-acts{opacity:1;pointer-events:auto}}
 @media (max-width:880px){
   .yx-bar{flex-wrap:wrap;gap:8px 10px;padding:10px 12px}
@@ -1058,10 +1316,13 @@ window.__ModuleLoader__.load({
   .yx-col{flex:none;min-width:0}
   .yx-col + .yx-col{border-left:0;border-top:1px solid var(--line)}
   .yx-head{padding:9px 12px 8px}
-  .yx-row{padding:10px 12px}
-  .yx-title{font-size:15px}
-  .yx-rows{flex:none;overflow:visible;padding-bottom:14px}
-}
+      .yx-row{padding:10px 12px}
+      .yx-title{font-size:15px}
+      .yx-rows{flex:none;overflow:visible;padding-bottom:14px}
+      .yx-flow-body{flex-direction:column;overflow-y:auto}
+      .yx-flow-side{width:auto;max-height:210px;border-right:0;border-bottom:1px solid var(--line)}
+      .yx-flow-main{overflow:visible;padding:12px}
+    }
 `
 
     // 可流转状态列表：看板行内和详情抽屉都用这一份，避免两处各写一套错误处理
@@ -1100,6 +1361,366 @@ window.__ModuleLoader__.load({
       return dark
     }
 
+    function FeatureTabs({ active, flowAvailable, onChange }) {
+      if (!flowAvailable) return null
+      return h('nav', { className: 'yx-tabbar', role: 'tablist', 'aria-label': '功能切换' },
+        [{ id: 'board', name: '看板' }, { id: 'flow', name: '流水线' }].map((item) => h('button', {
+          key: item.id,
+          type: 'button',
+          role: 'tab',
+          className: 'yx-tab',
+          'aria-selected': active === item.id,
+          onClick: () => { if (active !== item.id) onChange(item.id) },
+        }, item.name)))
+    }
+
+    function useFlowPipelines(orgId, reloadKey) {
+      const [state, setState] = useState({ pipelines: null, total: 0, loading: false, error: '' })
+      useEffect(() => {
+        let stop = false
+        setState((current) => ({ ...current, loading: true, error: '' }))
+        rpc('pipelines', { orgId: orgId || undefined, page: 1, perPage: 30 }).then((data) => {
+          if (stop) return
+          const list = Array.isArray(data?.items) ? data.items : []
+          setState({ pipelines: list, total: Number(data?.total) || list.length, loading: false, error: '' })
+        }).catch((err) => {
+          if (stop) return
+          setState((current) => ({
+            pipelines: current.pipelines || [], total: current.total, loading: false, error: err.message,
+          }))
+        })
+        return () => { stop = true }
+      }, [orgId, reloadKey])
+      return state
+    }
+
+    function useStoredFlowPipeline(pipelines) {
+      const [selectedPipelineId, setSelectedPipelineId] = useState(() => localStorage.getItem('yunxiao.flowPipelineId') || '')
+      useEffect(() => {
+        if (!Array.isArray(pipelines)) return
+        setSelectedPipelineId((current) => {
+          const next = pipelines.some((item) => item.pipelineId === current) ? current : (pipelines[0]?.pipelineId || '')
+          if (next) localStorage.setItem('yunxiao.flowPipelineId', next)
+          return next
+        })
+      }, [pipelines])
+      function choosePipeline(pipelineId) {
+        localStorage.setItem('yunxiao.flowPipelineId', pipelineId)
+        setSelectedPipelineId(pipelineId)
+      }
+      return [selectedPipelineId, choosePipeline]
+    }
+
+    function useFlowRuns(orgId, pipelineId, reloadKey, liveTick) {
+      const [state, setState] = useState({ runs: null, total: 0, loading: false, error: '' })
+      useEffect(() => {
+        if (!pipelineId) {
+          setState({ runs: [], total: 0, loading: false, error: '' })
+          return undefined
+        }
+        let stop = false
+        setState((current) => ({ ...current, loading: true, error: '' }))
+        rpc('pipelineRuns', {
+          orgId: orgId || undefined, pipelineId, page: 1, perPage: 10,
+        }).then((data) => {
+          if (stop) return
+          const items = Array.isArray(data?.items) ? data.items : []
+          setState({ runs: items, total: Number(data?.total) || items.length, loading: false, error: '' })
+        }).catch((err) => {
+          if (stop) return
+          setState({ runs: [], total: 0, loading: false, error: err.message })
+        })
+        return () => { stop = true }
+      }, [pipelineId, orgId, reloadKey, liveTick])
+      return state
+    }
+
+    function useStoredFlowRun(runs) {
+      const [selectedRunId, setSelectedRunId] = useState('')
+      useEffect(() => {
+        if (!Array.isArray(runs)) return
+        setSelectedRunId((current) => (
+          runs.some((item) => item.pipelineRunId === current) ? current : (runs[0]?.pipelineRunId || '')
+        ))
+      }, [runs])
+      return [selectedRunId, setSelectedRunId]
+    }
+
+    function useFlowRunDetail(orgId, pipelineId, runId, reloadKey, liveTick) {
+      const [state, setState] = useState({ detail: null, runId: '', loading: false, error: '' })
+      useEffect(() => {
+        if (!pipelineId || !runId) {
+          setState({ detail: null, runId: '', loading: false, error: '' })
+          return undefined
+        }
+        let stop = false
+        setState((current) => ({
+          detail: current.runId === runId ? current.detail : null,
+          runId, loading: true, error: '',
+        }))
+        rpc('pipelineRun', {
+          orgId: orgId || undefined, pipelineId, pipelineRunId: runId,
+        }).then((data) => {
+          if (!stop) setState({ detail: data, runId, loading: false, error: '' })
+        }).catch((err) => {
+          if (!stop) setState({ detail: null, runId, loading: false, error: err.message })
+        })
+        return () => { stop = true }
+      }, [pipelineId, runId, orgId, reloadKey, liveTick])
+      return state
+    }
+
+    function parseFlowRunParams(text) {
+      const trimmed = String(text ?? '').trim()
+      if (!trimmed) return null
+      let parsed
+      try {
+        parsed = JSON.parse(trimmed)
+      } catch {
+        throw new Error('运行参数必须是合法的 JSON 对象')
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('运行参数必须是 JSON 对象')
+      }
+      return parsed
+    }
+
+    function FlowPipelineSidebar({
+      pipelines, total, loading, filter, onFilterChange, selectedId, onSelect,
+    }) {
+      const visible = (pipelines || []).filter((item) => {
+        const keyword = filter.trim().toLowerCase()
+        return !keyword || String(item.pipelineName || '').toLowerCase().includes(keyword)
+      })
+      return h('aside', { className: 'yx-flow-side' },
+        h('label', { className: 'yx-flow-search' },
+          h('input', {
+            className: 'yx-input yx-flow-filter', value: filter, placeholder: '搜索流水线',
+            'aria-label': '搜索流水线', onChange: (event) => onFilterChange(event.target.value),
+          })),
+        !loading && pipelines?.length
+          ? h('div', { style: { fontSize: 12, color: 'var(--m-muted)' } },
+              `共 ${total} 条${total > pipelines.length ? `，显示前 ${pipelines.length} 条` : ''}`)
+          : null,
+        loading && !pipelines ? h('div', { className: 'yx-flow-empty' }, '加载中…') : null,
+        !loading && pipelines && !pipelines.length ? h('div', { className: 'yx-flow-empty' }, '暂无可见流水线') : null,
+        h('div', { className: 'yx-flow-list' },
+          visible.map((item) => h('button', {
+            key: item.pipelineId, type: 'button', className: 'yx-flow-pipe',
+            'aria-pressed': item.pipelineId === selectedId,
+            onClick: () => onSelect(item.pipelineId),
+          },
+            h('div', { className: 'yx-flow-pipe-name' }, item.pipelineName || `流水线 ${item.pipelineId}`),
+            h('div', { className: 'yx-flow-pipe-meta' },
+              `#${item.pipelineId}${item.createTime ? ` · ${formatTime(item.createTime, true)}` : ''}`)))),
+        !loading && (pipelines || []).length > 0 && visible.length === 0
+          ? h('div', { className: 'yx-flow-empty' }, '没有匹配的流水线')
+          : null)
+    }
+
+    function FlowRunHistory({ runs, total, loading, error, selectedRunId, onSelect }) {
+      return h('section', { className: 'yx-flow-section' },
+        h('h3', { className: 'yx-flow-section-title' },
+          '运行记录',
+          h('span', { className: 'yx-flow-count' }, loading ? '加载中…' : `${total} 条`)),
+        error ? h('div', {
+          role: 'alert',
+          style: { color: 'var(--m-err)', background: 'var(--m-err-bg)', borderRadius: 8, padding: '7px 10px', fontSize: 12.5, marginBottom: 8 },
+        }, error) : null,
+        runs?.length
+          ? h('div', { className: 'yx-flow-runs' },
+              runs.map((run) => h('button', {
+                key: run.pipelineRunId, type: 'button', className: 'yx-flow-run',
+                'aria-pressed': run.pipelineRunId === selectedRunId,
+                onClick: () => onSelect(run.pipelineRunId),
+              },
+                h('span', { className: 'yx-flow-run-id' }, `#${run.pipelineRunId}`),
+                h('span', { className: 'yx-fstatus', 'data-status': run.status }, flowStatusLabel(run.status)),
+                h('span', { style: { fontSize: 12, color: 'var(--m-ink2)' } }, flowTriggerLabel(run.triggerMode)),
+                h('span', { className: 'yx-flow-run-meta' },
+                  [
+                    run.startTime ? `开始 ${formatTime(run.startTime)}` : '',
+                    run.startTime && run.endTime ? `耗时 ${formatDuration(run.endTime - run.startTime)}` : '',
+                  ].filter(Boolean).join(' · ')))))
+          : (!loading ? h('div', { className: 'yx-flow-empty' }, '暂无运行记录') : null),
+        !loading && total > (runs?.length || 0)
+          ? h('div', { style: { fontSize: 11.5, color: 'var(--m-muted)', marginTop: 6 } },
+              `仅显示最近的 ${runs?.length || 0} 条运行记录`)
+          : null)
+    }
+
+    function FlowRunDetailSection({ selectedRunId, detail, loading, error }) {
+      return h('section', { className: 'yx-flow-section' },
+        h('h3', { className: 'yx-flow-section-title' }, selectedRunId ? `运行详情 #${selectedRunId}` : '运行详情'),
+        loading && !detail
+          ? h('div', { className: 'yx-flow-empty' }, '加载运行详情…')
+          : error
+            ? h('div', {
+                role: 'alert',
+                style: { color: 'var(--m-err)', background: 'var(--m-err-bg)', borderRadius: 8, padding: '7px 10px', fontSize: 12.5 },
+              }, error)
+            : detail
+              ? h('div', { className: 'yx-flow-detail' },
+                  h('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '8px 10px', marginBottom: 9 } },
+                    h('span', { className: 'yx-fstatus', 'data-status': detail.status }, flowStatusLabel(detail.status)),
+                    h('span', { className: 'yx-flow-meta' },
+                      `${flowTriggerLabel(detail.triggerMode)} · 开始 ${detail.startTime ? formatTime(detail.startTime) : '—'}${detail.endTime ? ` · 结束 ${formatTime(detail.endTime)}` : ''}`)),
+                  detail.stages?.length
+                    ? detail.stages.map((stage) => h('div', { key: stage.index, className: 'yx-flow-stage' },
+                        h('div', { className: 'yx-flow-stage-head' },
+                          h('span', { className: 'yx-fstatus', 'data-status': stage.status }, flowStatusLabel(stage.status)),
+                          h('span', null, stage.name || stage.index)),
+                        (stage.jobs || []).map((job, jobIndex) => h('div', {
+                          key: `${stage.index}:${job.id}:${jobIndex}`, className: 'yx-flow-job',
+                        },
+                          h('span', null, job.name || job.id || '任务'),
+                          h('span', { className: 'yx-fstatus', 'data-status': job.status }, flowStatusLabel(job.status)),
+                          h('span', { className: 'yx-flow-job-meta' },
+                            [
+                              job.startTime ? formatTime(job.startTime) : '',
+                              job.runnerStatus ? `Runner ${job.runnerStatus}` : '',
+                            ].filter(Boolean).join(' · '))))))
+                    : h('div', { className: 'yx-flow-empty' }, '暂无阶段信息'))
+              : h('div', { className: 'yx-flow-empty' }, selectedRunId ? '加载运行详情…' : '选择一次运行查看阶段与任务状态'))
+    }
+
+    function FlowPanel({ orgId, orgName, onClose }) {
+      const dark = useHostTheme()
+      const [pipelineFilter, setPipelineFilter] = useState('')
+      const [pipeTick, setPipeTick] = useState(0)
+      const [runsTick, setRunsTick] = useState(0)
+      const [detailTick, setDetailTick] = useState(0)
+      const [liveTick, setLiveTick] = useState(0)
+      const [runOpen, setRunOpen] = useState(false)
+      const [runParams, setRunParams] = useState('')
+      const [runError, setRunError] = useState('')
+      const [running, setRunning] = useState(false)
+      const [notice, setNotice] = useState('')
+      const pipelineState = useFlowPipelines(orgId, pipeTick)
+      const [selectedPipelineId, choosePipelineId] = useStoredFlowPipeline(pipelineState.pipelines)
+      const runState = useFlowRuns(orgId, selectedPipelineId, runsTick, liveTick)
+      const [selectedRunId, setSelectedRunId] = useStoredFlowRun(runState.runs)
+      const detailState = useFlowRunDetail(orgId, selectedPipelineId, selectedRunId, detailTick, liveTick)
+
+      const hasActiveRun = (runState.runs || []).some(flowRunActive) || flowRunActive(detailState.detail)
+      useEffect(() => {
+        if (!hasActiveRun) return undefined
+        const timer = setInterval(() => setLiveTick((value) => value + 1), 5000)
+        return () => clearInterval(timer)
+      }, [hasActiveRun, selectedPipelineId, selectedRunId])
+
+      function refreshAll() {
+        setPipeTick((value) => value + 1)
+        setRunsTick((value) => value + 1)
+        setDetailTick((value) => value + 1)
+        setNotice('')
+      }
+
+      function choosePipeline(pipelineId) {
+        choosePipelineId(pipelineId)
+        setSelectedRunId('')
+        setRunOpen(false)
+        setRunParams('')
+        setRunError('')
+        setNotice('')
+      }
+
+      async function submitRun() {
+        setRunError('')
+        setNotice('')
+        let params
+        try {
+          params = parseFlowRunParams(runParams)
+        } catch (err) {
+          setRunError(err.message)
+          return
+        }
+        setRunning(true)
+        try {
+          const result = await rpc('runPipeline', {
+            orgId: orgId || undefined, pipelineId: selectedPipelineId, ...(params ? { params } : {}),
+          })
+          setNotice(`已触发流水线运行 #${result.pipelineRunId}`)
+          setRunOpen(false)
+          setRunParams('')
+          setSelectedRunId(result.pipelineRunId)
+          setRunsTick((value) => value + 1)
+          setDetailTick((value) => value + 1)
+        } catch (err) {
+          setRunError(err.message)
+        } finally {
+          setRunning(false)
+        }
+      }
+
+      const selectedPipeline = (pipelineState.pipelines || []).find((item) => item.pipelineId === selectedPipelineId) || null
+      return h('div', { className: 'yx-app', 'data-yx-theme': dark ? 'dark' : 'light' },
+        h('style', null, CSS),
+        h(FeatureTabs, {
+          active: 'flow', flowAvailable: true,
+          onChange: (tab) => { if (tab === 'board') onClose() },
+        }),
+        h('header', { className: 'yx-bar' },
+          h('div', { className: 'yx-i-brand' },
+            h('h1', { className: 'yx-h1' }, '云效流水线'),
+            orgName ? h('span', { style: { fontSize: 12, color: 'var(--m-muted)' } }, orgName) : null),
+          h('div', { className: 'yx-actions' },
+            h('button', {
+              className: 'yx-btn', type: 'button', disabled: pipelineState.loading, onClick: refreshAll,
+            }, pipelineState.loading ? '刷新中…' : '刷新'))),
+        notice ? h('div', { className: 'yx-notice', role: 'status', 'data-kind': 'ok' }, notice) : null,
+        pipelineState.error ? h('div', { className: 'yx-notice', role: 'alert' }, pipelineState.error) : null,
+        h('div', { className: 'yx-flow-body' },
+          h(FlowPipelineSidebar, {
+            pipelines: pipelineState.pipelines, total: pipelineState.total, loading: pipelineState.loading,
+            filter: pipelineFilter, onFilterChange: setPipelineFilter,
+            selectedId: selectedPipelineId, onSelect: choosePipeline,
+          }),
+          h('main', { className: 'yx-flow-main' },
+            !selectedPipeline
+              ? h('div', { className: 'yx-flow-empty' }, pipelineState.pipelines?.length
+                  ? '请选择左侧流水线'
+                  : (pipelineState.loading ? '加载流水线…' : '暂无可查看的流水线'))
+              : h('div', null,
+                  h('div', { className: 'yx-flow-head' },
+                    h('div', { style: { minWidth: 0, flex: 1 } },
+                      h('h2', { className: 'yx-flow-title' }, selectedPipeline.pipelineName || `流水线 ${selectedPipeline.pipelineId}`),
+                      h('div', { className: 'yx-flow-meta' },
+                        `流水线 #${selectedPipeline.pipelineId}${selectedPipeline.createTime ? ` · 创建于 ${formatTime(selectedPipeline.createTime)}` : ''}`)),
+                    h('button', {
+                      className: 'yx-new', type: 'button',
+                      onClick: () => { setRunOpen((value) => !value); setRunError(''); setNotice('') },
+                    }, runOpen ? '收起运行参数' : '运行流水线')),
+                  runOpen ? h('div', { className: 'yx-flow-runbox' },
+                    h('div', { style: { fontSize: 12.5, fontWeight: 600, marginBottom: 5 } }, '运行参数（可选，JSON 对象）'),
+                    h('textarea', {
+                      rows: 3, value: runParams, placeholder: '例如 {"envs":{"ENV":"test"}}',
+                      'aria-label': '运行参数 JSON', onChange: (event) => setRunParams(event.target.value),
+                    }),
+                    h('div', { style: { fontSize: 11.5, color: 'var(--m-muted)', margin: '5px 0 8px' } },
+                      '不填参数将按流水线默认配置运行；参数格式由云效流水线定义。触发运行需要流水线读写权限。'),
+                    runError ? h('div', {
+                      role: 'alert',
+                      style: { color: 'var(--m-err)', background: 'var(--m-err-bg)', borderRadius: 8, padding: '7px 10px', fontSize: 12.5, marginBottom: 8 },
+                    }, runError) : null,
+                    h('div', { style: { display: 'flex', gap: 8, justifyContent: 'flex-end' } },
+                      h('button', {
+                        type: 'button', onClick: () => { setRunOpen(false); setRunError(''); setRunParams('') },
+                        style: { border: '1px solid var(--m-line)', background: 'var(--m-bg)', color: 'var(--m-ink2)', borderRadius: 8, padding: '6px 13px', cursor: 'pointer', fontSize: 12.5 },
+                      }, '取消'),
+                      h('button', {
+                        type: 'button', className: 'yx-new', disabled: running, onClick: submitRun,
+                      }, running ? '运行中…' : '确认运行')))
+                    : null,
+                  h(FlowRunHistory, {
+                    runs: runState.runs, total: runState.total, loading: runState.loading, error: runState.error,
+                    selectedRunId, onSelect: (runId) => { setSelectedRunId(runId); setNotice('') },
+                  }),
+                  h(FlowRunDetailSection, {
+                    selectedRunId, detail: detailState.detail, loading: detailState.loading, error: detailState.error,
+                  })))))
+    }
+
     function Board({ ctx }) {
       const dark = useHostTheme()
       const [projects, setProjects] = useState([])
@@ -1126,6 +1747,9 @@ window.__ModuleLoader__.load({
       const [settings, setSettings] = useState(null)
       const [helpOpen, setHelpOpen] = useState(false)
       const [sheetOpen, setSheetOpen] = useState(false)
+      const [flowCapabilities, setFlowCapabilities] = useState({ available: false, provisional: false, error: '' })
+      const [flowOpen, setFlowOpen] = useState(false)
+      const [flowCheckTick, setFlowCheckTick] = useState(0)
       const [orgs, setOrgs] = useState({ organizations: [], organizationId: '', edition: '', error: null })
       const [versionInfo, setVersionInfo] = useState(null)
       const [upgradeState, setUpgradeState] = useState(null)
@@ -1151,6 +1775,20 @@ window.__ModuleLoader__.load({
         rpc('version').then((data) => { if (!stop) setVersionInfo(data) }).catch(() => {})
         return () => { stop = true }
       }, [])
+
+      useEffect(() => {
+        let stop = false
+        rpc('flowCapabilities', { orgId: orgId || undefined }).then((data) => {
+          if (!stop) setFlowCapabilities(data || { available: false, provisional: false, error: '' })
+        }).catch((err) => {
+          if (!stop) {
+            setFlowCapabilities({
+              available: true, provisional: true, error: err?.message || '读取流水线权限失败',
+            })
+          }
+        })
+        return () => { stop = true }
+      }, [orgId, tick, flowCheckTick])
 
       async function upgradePlugin() {
         setUpgradeState({ status: 'running' })
@@ -1597,9 +2235,7 @@ window.__ModuleLoader__.load({
         }
       }
 
-      async function saveSettings(form) {
-        await rpc('saveSettings', form)
-        setSettings(null)
+      async function reloadConnectionData() {
         // 连接参数变了，整块重建：组织 → 项目 → 看板
         setLoading(true)
         setError(null)
@@ -1614,20 +2250,40 @@ window.__ModuleLoader__.load({
           setProjects(list)
           const next = list[0]?.id || ''
           if (!next) {
-            setError(new Error('这个组织下没有可访问的项目'))
-            return
+            const missing = new Error('这个组织下没有可访问的项目')
+            setError(missing)
+            return missing
           }
           setSpaceId(next)
           const nextAssignee = landAssignee(next)
           // 本闭包里的 assignee 仍是旧值，重建后必须按无负责人筛选拉取
           const board = await rpc('board', { spaceId: next, category, q, priority, assignee: nextAssignee, orgId: activeOrg })
           applyBoard(board, next)
-          setError(board.columns?.length ? null : new Error('这个项目下没有可访问的工作项'))
+          if (!board.columns?.length) {
+            const empty = new Error('这个项目下没有可访问的工作项')
+            setError(empty)
+            return empty
+          }
+          setError(null)
         } catch (err) {
           setError(err)
+          return err
         } finally {
           setLoading(false)
+          setFlowCheckTick((value) => value + 1)
         }
+        return null
+      }
+
+      async function saveSettings(form) {
+        await rpc('saveSettings', form)
+        setSettings(null)
+        await reloadConnectionData()
+      }
+
+      if (flowOpen && flowCapabilities.available) {
+        const orgName = orgs.organizations.find((org) => org.id === orgId)?.name || ''
+        return h(FlowPanel, { orgId, orgName, onClose: () => setFlowOpen(false) })
       }
 
       const note = emptyText(error, columns, q, assignee)
@@ -1645,6 +2301,10 @@ window.__ModuleLoader__.load({
 
       return h('div', { className: 'yx-app', 'data-yx-theme': dark ? 'dark' : 'light' },
         h('style', null, CSS),
+        h(FeatureTabs, {
+          active: 'board', flowAvailable: flowCapabilities.available,
+          onChange: (tab) => { if (tab === 'flow' && flowCapabilities.available) setFlowOpen(true) },
+        }),
         h('header', { className: 'yx-bar' },
           h('div', { className: 'yx-i-brand' },
             h('h1', { className: 'yx-h1' }, '云效进度'),
@@ -1705,6 +2365,10 @@ window.__ModuleLoader__.load({
           h('button', { className: 'yx-new yx-i-new', type: 'button', onClick: openCreate, disabled: !spaceId }, '新建'))),
 
         notice ? h('div', { className: 'yx-notice', role: error ? 'alert' : 'status', 'data-kind': error ? 'error' : 'ok' }, notice) : null,
+        flowCapabilities.provisional && flowCapabilities.error
+          ? h('div', { className: 'yx-notice', role: 'status' },
+              `流水线权限暂时无法确认：${flowCapabilities.error}。仍可打开流水线页重试。`)
+          : null,
         note ? h('div', { className: 'yx-note' }, h(Icon), h('div', null, note)) : null,
 
         groups.map((group) => h('div', { key: group.category, className: 'yx-group' },
@@ -1823,9 +2487,10 @@ window.__ModuleLoader__.load({
             ['详情与流转', '点击工作项查看状态、负责人、创建人、项目、时间、描述、附件和评论；附件里的图片与视频可在详情内直接预览，其余类型点击下载；右上角「流转」可直接切换状态，不用回到看板；详情内可直接发布评论，点「编辑」修改标题、描述和负责人；含图片/表格的描述保存前会二次确认。状态流转会调用云效接口；令牌无工作项写权限时，操作会失败，不会仅在本地改变状态。'],
             ['创建工作项', '点击「新建」填写标题、描述和负责人，创建需求或缺陷；创建完成后可在看板中查看。负责人列表和工作项类型由所选项目加载。'],
             ['派发到工作区', '点击开放状态工作项上的「处理」（看板行内或详情右上角），选择工作区后会启动会话并预填工作提示。插件会尝试将工作项流转到开发阶段；完成并推送后可使用 yunxiao_transition 更新状态。'],
-            ['评论与提交关联', '详情内可直接发布 Markdown 评论；AI 侧使用 yunxiao_comment 将改动说明写入工作项评论，推送后可附带提交 SHA、标题和 Codeup 提交页 URL 关联提交。'],
-            ['令牌与组织权限', '令牌需具备项目和工作项读取权限，否则无法读取看板数据。中心版需填写组织 ID；组织列表需要组织读取权限，没有该权限时可使用已填写的组织 ID，但无法浏览其他组织。创建、状态流转、评论等写入功能还需相应写权限。令牌只保存在 Host 侧，不会回显到看板。'],
-            ['配置入口', '点击「设置」填写云效个人访问令牌、组织 ID、API 域名和版本。中心版通常需要组织 ID；Region 版组织 ID 留空，并按需填写组织 API 域名。'],
+                ['评论与提交关联', '详情内可直接发布 Markdown 评论；AI 侧使用 yunxiao_comment 将改动说明写入工作项评论，推送后可附带提交 SHA、标题和 Codeup 提交页 URL 关联提交。'],
+                ['流水线', '当云效账号或令牌具备流水线权限时，顶部会显示「看板 / 流水线」Tab 切换。可在流水线页查看流水线列表、最近运行记录、阶段与任务状态，并使用默认配置或可选 JSON 运行参数触发新的运行；没有流水线读写权限时，触发运行会被云效拒绝并显示原因。'],
+                ['账号登录与权限', '可在「设置」中点击「使用云效账号登录」，在浏览器完成 OAuth 授权后插件会自动保存并刷新访问令牌；也可继续使用个人访问令牌。请确认授权账号在目标项目中拥有「项目协作」读写权限；OAuth 权限等同授权账号在云效中的权限，不按 scope 缩小，也不会自动授予权限。中心版需填写组织 ID；组织列表需要组织读取权限，没有该权限时可使用已填写的组织 ID，但无法浏览其他组织。创建、状态流转、评论等写入功能还需相应写权限。令牌只保存在 Host 侧，不会回显到看板。'],
+            ['配置入口', '点击「设置」使用云效账号登录，或填写个人访问令牌、组织 ID、API 域名和版本。两种凭据同时存在时优先使用网页授权，退出登录后回退到个人访问令牌。中心版通常需要组织 ID；Region 版组织 ID 留空，并按需填写组织 API 域名。'],
           ].map(([title, text]) => h('section', { key: title, style: { padding: '12px 0', borderTop: '1px solid var(--m-line-soft)' } },
             h('div', { style: { fontWeight: 650, color: 'var(--m-ink)', marginBottom: 3 } }, title),
             h('div', { style: { color: 'var(--m-ink2)' } }, text))),
@@ -1842,7 +2507,10 @@ window.__ModuleLoader__.load({
             h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: 8 } },
               h('button', { type: 'button', onClick: () => setCreateOpen(false), style: fieldStyle }, '取消'),
               h('button', { type: 'button', onClick: submitCreate, disabled: creating || !createForm.subject.trim() || !createForm.assignedTo || !members.length || !createForm.workitemTypeId || typesLoading || !!typesError, style: { ...fieldStyle, background: 'var(--m-primary)', color: 'var(--m-primary-ink)', opacity: creating || !createForm.subject.trim() || !createForm.assignedTo || !members.length || !createForm.workitemTypeId || typesLoading || !!typesError ? .55 : 1 } }, creating ? '创建中…' : '创建')))) : null,
-        settings ? h(Settings, { initial: settings, orgs, onSave: saveSettings, onClose: () => setSettings(null) }) : null,
+        settings ? h(Settings, {
+          initial: settings, orgs, onSave: saveSettings, onClose: () => setSettings(null),
+          onAuthChanged: reloadConnectionData,
+        }) : null,
         detail ? h(Detail, {
           serial: detail.serial,
           detail: detail.detail,
@@ -1877,7 +2545,7 @@ window.__ModuleLoader__.load({
         }, Board))
       },
       // 纯函数单元测试入口；浏览器加载时由 module loader 忽略
-      __test: { isHtml, hasRichMedia, editPatch, markdownToHtml, commentKind, mergePeople, mergeMemberOptions, assigneeOptionsWithFallback, emptyText },
+          __test: { isHtml, hasRichMedia, editPatch, markdownToHtml, commentKind, mergePeople, mergeMemberOptions, assigneeOptionsWithFallback, emptyText, oauthSummary, oauthScopeText, flowStatusLabel, flowTriggerLabel, flowRunActive, parseFlowRunParams },
     }
   },
 })

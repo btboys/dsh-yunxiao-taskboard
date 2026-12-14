@@ -1,5 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
 
 // client.js 是浏览器模块：用假的 module loader 和 React 在 Node 里加载，只取纯函数做行为测试
 let captured = null
@@ -16,7 +17,7 @@ const exported = captured.factory((name) => {
   if (name === 'react') return stubReact
   throw new Error(`unexpected module: ${name}`)
 })
-const { isHtml, hasRichMedia, editPatch, markdownToHtml, commentKind, mergePeople, mergeMemberOptions, assigneeOptionsWithFallback, emptyText } = exported.__test
+const { isHtml, hasRichMedia, editPatch, markdownToHtml, commentKind, mergePeople, mergeMemberOptions, assigneeOptionsWithFallback, emptyText, oauthSummary, oauthScopeText, flowStatusLabel, flowTriggerLabel, flowRunActive, parseFlowRunParams } = exported.__test
 
 test('client edit patch only submits changed fields', () => {
   const detail = { subject: '旧标题', description: '旧描述' }
@@ -60,6 +61,74 @@ test('filtered empty board explains the assignee filter', () => {
   assert.equal(emptyText(null, [{ cards: [] }], '', 'u1'), '该负责人下暂无工作项')
   assert.equal(emptyText(null, [{ cards: [] }], 'EVXU-1', ''), '没有匹配的工作项')
   assert.equal(emptyText(null, [{ cards: [] }], '', ''), '这里还没有工作项')
+})
+
+test('missing token prompt offers OAuth login as well as PAT', () => {
+  assert.equal(
+    emptyText(new Error('未配置云效令牌，也未登录云效账号'), null, '', ''),
+    '未配置云效令牌，请在插件设置里登录云效账号或填写令牌',
+  )
+})
+
+test('OAuth status summary covers pending, connected, other site and expired states', () => {
+  assert.equal(oauthSummary(null), '')
+  assert.equal(oauthSummary({ pending: { startedAt: 1 }, connected: false }), '等待浏览器完成授权')
+  assert.equal(oauthSummary({ connected: true, matchesBaseUrl: false, usable: false }), '授权属于其他站点，请在当前站点重新登录')
+  assert.equal(oauthSummary({ connected: true, matchesBaseUrl: true, needsReauth: true, usable: false }), '授权已失效，请重新登录')
+  assert.equal(oauthSummary({ connected: true, matchesBaseUrl: true, needsReauth: false, usable: true }), '已通过云效账号登录')
+  assert.equal(oauthSummary({ connected: false, usable: false }), '尚未登录云效账号')
+})
+
+test('OAuth UI reminds users to grant project collaboration read/write permission', async () => {
+  const source = await readFile(new URL('../client.js', import.meta.url), 'utf8')
+  assert.match(source, /项目协作.*读写权限/)
+})
+
+test('OAuth scope text translates product codes and access levels', () => {
+  assert.equal(
+    oauthScopeText('app_stack:read assistanx:read base:read codeup:read flow:read packages:read projex:read_write test_hub:read'),
+    '应用交付（只读）、云效 AI 助手（只读）、组织管理（只读）、代码管理（只读）、流水线（只读）、制品仓库（只读）、项目协作（读写）、测试管理（只读）',
+  )
+  assert.equal(oauthScopeText('projex:read unknown:read custom:read_write'), '项目协作（只读）、unknown（只读）、custom（读写）')
+  assert.equal(oauthScopeText(''), '由云效账号权限决定')
+  assert.equal(oauthScopeText(null), '由云效账号权限决定')
+})
+
+test('pipeline status, trigger labels and active state are presented in Chinese', () => {
+  assert.equal(flowStatusLabel('SUCCESS'), '成功')
+  assert.equal(flowStatusLabel('FAIL'), '失败')
+  assert.equal(flowStatusLabel('RUNNING'), '运行中')
+  assert.equal(flowStatusLabel('WAITING'), '等待中')
+  assert.equal(flowStatusLabel('CANCELED'), '已取消')
+  assert.equal(flowStatusLabel('UNKNOWN_X'), 'UNKNOWN_X')
+  assert.equal(flowTriggerLabel(1), '人工触发')
+  assert.equal(flowTriggerLabel(2), '定时触发')
+  assert.equal(flowTriggerLabel(3), '代码提交触发')
+  assert.equal(flowTriggerLabel(5), '流水线触发')
+  assert.equal(flowTriggerLabel(6), 'Webhook 触发')
+  assert.equal(flowTriggerLabel(99), '模式 99')
+  assert.equal(flowRunActive({ status: 'RUNNING' }), true)
+  assert.equal(flowRunActive({ status: 'WAITING' }), true)
+  assert.equal(flowRunActive({ status: 'SUCCESS' }), false)
+})
+
+test('flow run params accepts a JSON object and rejects invalid input', () => {
+  assert.equal(parseFlowRunParams(''), null)
+  assert.equal(parseFlowRunParams('   '), null)
+  assert.deepEqual(parseFlowRunParams('{"envs":{"ENV":"test"}}'), { envs: { ENV: 'test' } })
+  assert.throws(() => parseFlowRunParams('{bad'), /合法的 JSON 对象/)
+  assert.throws(() => parseFlowRunParams('[]'), /JSON 对象/)
+  assert.throws(() => parseFlowRunParams('null'), /JSON 对象/)
+})
+
+test('board and pipelines switch through a shared tab bar', async () => {
+  const source = await readFile(new URL('../client.js', import.meta.url), 'utf8')
+  assert.match(source, /function FeatureTabs\(/)
+  assert.match(source, /role: 'tablist'/)
+  assert.match(source, /role: 'tab'/)
+  assert.match(source, /aria-selected/)
+  assert.doesNotMatch(source, /返回看板/)
+  assert.doesNotMatch(source, /yx-flow-entry/)
 })
 
 test('assignee options include project members regardless of active filters', () => {

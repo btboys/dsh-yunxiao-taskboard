@@ -7,6 +7,8 @@ DeepSeek Harness（DSH）插件：把阿里云云效的**需求和缺陷**按状
 ## ✨ 功能
 
 - 📋 **按状态看板** - 需求 / 缺陷分栏，按状态列展示，支持关键词与编号检索；工具条一行、手机两行，配色跟随宿主明暗主题
+- 🔑 **云效账号网页登录** - 设置页通过 OAuth 2.0 授权码 + PKCE 完成浏览器授权，自动保存并刷新访问令牌；保留个人访问令牌回退
+- 🏗️ **流水线** - 有流水线权限时通过顶部「看板 / 流水线」Tab 切换，可查看流水线、运行记录、阶段与任务状态，并用默认或自定义 JSON 参数触发运行
 - ✍️ **新建需求 / 缺陷** - 选择项目、类别和项目成员负责人；支持标题与描述，不支持附件
 - 🔍 **详情抽屉** - 状态、负责人、创建人、类型、项目、时间、描述（富文本排版保留）、附件
 - 💬 **评论展示与发布** - 详情抽屉内按时间展示评论（Markdown / 富文本均可读），可直接发布 Markdown 评论
@@ -14,7 +16,7 @@ DeepSeek Harness（DSH）插件：把阿里云云效的**需求和缺陷**按状
 - 🖼️ **图片预览** - 描述内图片经 Host 换取 OSS 直链，点开弹层等比预览，不跳转不下载
 - 🚀 **一键派发** - 「处理」按钮选择工作区，直接起会话并预填 prompt
 - 📝 **改动留档** - `yunxiao_comment` 把每次改动写成需求评论，推送后把 Codeup 提交关联到需求
-- 🛠️ **原生工具** - `yunxiao_workitems`（查询）、`yunxiao_project_members`（选择负责人）、`yunxiao_create_workitem`（创建 Req/Bug）、`yunxiao_transition`（流转状态）、`yunxiao_comment`（评论留档 / 关联提交）
+- 🛠️ **原生工具** - `yunxiao_workitems`（查询）、`yunxiao_project_members`（选择负责人）、`yunxiao_create_workitem`（创建 Req/Bug）、`yunxiao_transition`（流转状态）、`yunxiao_comment`（评论留档 / 关联提交）、`yunxiao_pipelines`（流水线与运行查询）、`yunxiao_run_pipeline`（触发运行）
 - 🔐 **令牌只在 Host** - 令牌不出 Host 进程，前端不回显、不进日志
 - 🔄 **版本更新提醒** - 右上角显示当前版本；npm 有新版本时显示最新版号并可一键升级（重启 DSH 生效）
 
@@ -46,7 +48,7 @@ dsh plugin --profile <profile> add dsh-yunxiao-taskboard
 
 CLI 只装依赖，还要在「插件」页启用 `dsh-yunxiao-taskboard` 组合包（等价于在 profile 的 `dsh.profile.bundles` 里追加）。
 
-安装后刷新 DSH Web，在插件设置里填令牌（配置见下）。
+安装后在插件设置里使用云效账号登录，或填写个人访问令牌（配置见下）。
 
 ## ⚙️ 配置
 
@@ -54,12 +56,36 @@ CLI 只装依赖，还要在「插件」页启用 `dsh-yunxiao-taskboard` 组合
 
 | 字段 | 必填 | 空值退回 | 说明 |
 | --- | --- | --- | --- |
-| `token` | 是 | `YUNXIAO_API_KEY` | 云效个人访问令牌，`writeOnly` |
+| `token` | 未登录云效账号时必填 | `YUNXIAO_API_KEY` | 云效个人访问令牌，`writeOnly` |
 | `organizationId` | 中心版必填 | `YUNXIAO_ORG_ID` | Region 版留空 |
 | `baseUrl` | 否 | `YUNXIAO_API_BASE_URL` → `https://openapi-rdc.aliyuncs.com` | Region 版填组织域名 |
 | `edition` | 否 | 由 `organizationId` 是否为空推断 | `center` / `region` |
 
-请求头固定 `x-yunxiao-token`。
+请求鉴权：网页授权使用 `Authorization: Bearer <access_token>`；未登录、授权失效或刷新失败且配置了 PAT 时回退 `x-yunxiao-token`。同时存在有效 OAuth 授权与 PAT 时优先使用 OAuth。完整说明见 [docs/oauth-login.md](docs/oauth-login.md)。
+
+## 🔑 云效账号登录（OAuth 2.0）
+
+点击看板「设置」→「使用云效账号登录」：
+
+> 请确认授权账号在目标项目中拥有 **「项目协作」读写权限**。OAuth 只会继承账号在云效中的权限，不会自动授予项目协作读写权限。
+
+1. Host 发现当前站点的 OAuth 元数据，动态注册公共客户端（DCR），生成本次 `state` 与 PKCE S256。
+2. 在浏览器打开云效授权页；本地一次性回环回调校验 `state` 后用授权码换取令牌。
+3. 访问令牌、刷新令牌保存为 DSH `credentials` 的 `grant` 记录（`dsh-yunxiao-taskboard/oauth`），不写入 `yunxiao-taskboard.json`，也不会返回前端或写入日志。
+4. 访问令牌到期前自动刷新；遇到 401 时单次刷新并重试一次，并发请求共用一次刷新。刷新失败时清除无效授权并回退到已配置的 PAT。
+5. 「退出登录」删除本地凭据记录并切回 PAT（如果已配置）。
+
+限制：OAuth 权限跟随授权账号在云效中的角色，不能用 `scope` 缩小；目标项目需要「项目协作」读写权限；一次只保存当前站点的一份授权；本机随机端口回调要求浏览器与 DSH Host 在同一台机器；退出登录只删除本地凭据，不保证云效服务端令牌立即失效；Region 站点的真实 OAuth 授权尚未做线上验证。
+
+## 🏗️ 流水线
+
+插件会探测当前凭据能否读取流水线列表；有权限时顶部出现「看板 / 流水线」Tab 切换。
+
+- 查看流水线列表（界面显示前 30 条，可按名称搜索）、最近运行记录（界面显示最近 10 条），以及选中运行的阶段和任务状态。
+- 运行中的流水线每 5 秒自动刷新运行记录和详情。
+- 「运行流水线」可填写可选 JSON 参数（如运行变量、分支等），确认后调用云效 `CreatePipelineRun`；不填则使用流水线默认配置。
+- 查看需要流水线读权限；触发运行需要流水线读写权限。无权限时界面不显示入口，触发被拒时显示原因。
+- 详细 API、参数与限制见 [docs/pipelines.md](docs/pipelines.md)。
 
 ## ✍️ 新建需求与缺陷
 
@@ -102,6 +128,8 @@ yunxiao_comment({
 node --test        # 覆盖创建校验、成员选择、连接解析、看板、流转、评论列表与发布、需求编辑、客户端纯函数与版本比较
 ```
 
+OAuth 核心测试：`node --test test/oauth.test.js`。流水线服务端测试在 `test/yunxiao.test.js`。独立的 OAuth 探测脚本仍在 `node scripts/oauth-probe.mjs`，支持 `--scope` 对照和 `--json` 输出，说明见 [docs/oauth-probe.md](docs/oauth-probe.md)。
+
 发布（`files` 白名单已限定包内容，`prepublishOnly` 先跑测试）：
 
 ```bash
@@ -112,9 +140,9 @@ npm publish          # publishConfig.access = public
 代码结构：
 
 ```
-index.js          Host 侧插件入口（工具注册、/yunxiao 路由）
+index.js          Host 侧插件入口（工具注册、/yunxiao 路由、OAuth RPC）
 client.js         Client 侧看板与详情 UI
-server/           云效 API 封装、连接配置、看板逻辑
+server/           云效 API 封装、OAuth/凭据/请求鉴权、连接配置、看板逻辑
 test/             node:test 单测
 docs/superpowers/ 设计规格与实施计划
 ```

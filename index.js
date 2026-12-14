@@ -5,7 +5,8 @@ import { homedir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { spawn } from 'node:child_process'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { createClient, listOrganizations } from './server/yunxiao.js'
+import { createClient, flowCapabilityFromError, listOrganizations } from './server/yunxiao.js'
+import { createOAuthManager, DEFAULT_BASE_URL, normalizeBaseUrl } from './server/oauth.js'
 import { PACKAGE, compareVersions, desktopCliCandidates, fetchLatest, isLocalSpec, readDependencySpec, readVersion, resolveProfile } from './server/version.js'
 
 // ponytail: linked workspace cannot resolve dsh's own packages; resolve from the dsh entry instead.
@@ -123,9 +124,26 @@ export function apply(ctx, config) {
     }
     return merged
   }
+  // 凭据记录 key 的字面值即 credentialKey('dsh-yunxiao-taskboard', 'oauth')；不额外依赖凭据包的运行时导入，
+  // 让没有 credentials 服务或较旧 DSH 的组合仍能以 PAT 模式加载。
+  const oauth = createOAuthManager({
+    credentials: ctx.get('credentials'),
+    key: 'dsh-yunxiao-taskboard/oauth',
+  })
+  ctx.effect(() => () => oauth.dispose(), 'yunxiao: oauth session')
+
+  function oauthBaseUrl() {
+    const configured = String(effective().baseUrl || process.env.YUNXIAO_API_BASE_URL || '').trim()
+    return normalizeBaseUrl(configured || DEFAULT_BASE_URL)
+  }
+  function hasPat() {
+    const configured = effective().token || process.env.YUNXIAO_API_KEY || ''
+    return Boolean(String(configured).trim())
+  }
+
   const client = (orgId) => createClient(
     orgId ? { ...effective(), organizationId: orgId } : effective(),
-    { fetch: globalThis.fetch },
+    { fetch: globalThis.fetch, oauth },
   )
   let latestCheck = { at: 0, version: '' }
   async function latestVersion(force = false) {
@@ -196,13 +214,35 @@ export function apply(ctx, config) {
       writeFileSync(STORE, `${JSON.stringify(next, null, 2)}\n`, 'utf8')
       return methods.settings()
     },
+    oauthStatus: () => oauth.status({ baseUrl: oauthBaseUrl(), patToken: hasPat() }),
+    oauthLogin: async () => {
+      const result = await oauth.startLogin({ baseUrl: oauthBaseUrl() })
+      return { authorizeUrl: result.authorizeUrl, opened: result.opened }
+    },
+    oauthLogout: async () => {
+      await oauth.logout()
+      return methods.oauthStatus()
+    },
+    // 只有实际能列流水线时才显示入口；PAT 没有 scope 元数据，因此以 Flow API 的 200/403 为准。
+    flowCapabilities: async ({ orgId } = {}) => {
+      try {
+        await client(orgId).pipelines({ page: 1, perPage: 1 })
+        return { available: true, provisional: false, error: '' }
+      } catch (error) {
+        return flowCapabilityFromError(error)
+      }
+    },
+    pipelines: ({ orgId, ...query } = {}) => client(orgId).pipelines(query),
+    pipelineRuns: ({ orgId, ...query } = {}) => client(orgId).pipelineRuns(query),
+    pipelineRun: ({ orgId, ...query } = {}) => client(orgId).pipelineRun(query),
+    runPipeline: ({ orgId, ...input } = {}) => client(orgId).runPipeline(input),
     // 令牌没有组织管理读权限时列表读不到，退化成「只有当前组织」仍可正常用
     organizations: async () => {
       const current = effective()
       let organizations = []
       let error = null
       try {
-        organizations = await listOrganizations(current, { fetch: globalThis.fetch })
+        organizations = await listOrganizations(current, { fetch: globalThis.fetch, oauth })
       } catch (err) {
         error = err?.message || '读取组织列表失败'
       }
@@ -289,7 +329,12 @@ export function apply(ctx, config) {
         if (!method) throw new Error('未知方法')
         send(res, { ok: true, value: await method(body.args) })
       } catch (error) {
-        send(res, { ok: false, error: error?.message || '请求失败' })
+        send(res, {
+          ok: false,
+          error: error?.message || '请求失败',
+          status: error?.status ?? null,
+          errorCode: error?.errorCode ?? null,
+        })
       }
     },
   }), 'yunxiao: board rpc')
@@ -398,5 +443,42 @@ export function apply(ctx, config) {
     },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
     execute: (args) => methods.transition(args),
+  }))
+
+  ctx.tools.register(defineTool({
+    name: 'yunxiao_pipelines',
+    description: 'Read Yunxiao Flow pipelines and run history. action=list returns visible pipelines; action=runs returns recent runs for a pipeline; action=detail returns stages and jobs for one run. Requires pipeline read permission. Use yunxiao_run_pipeline to trigger a run.',
+    parameters: {
+      action: { type: 'string', required: true, enum: ['list', 'runs', 'detail'] },
+      pipelineId: { type: 'string', description: 'Pipeline ID from action=list.' },
+      pipelineRunId: { type: 'string', description: 'Run ID from action=runs.' },
+      pipelineName: { type: 'string', description: 'Optional pipeline name filter for action=list.' },
+      page: { type: 'integer' },
+      perPage: { type: 'integer' },
+      orgId: { type: 'string' },
+    },
+    output: { schema: { type: 'object', additionalProperties: true }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
+    async execute(args) {
+      if (args.action === 'list') {
+        return methods.pipelines({ orgId: args.orgId, page: args.page, perPage: args.perPage, pipelineName: args.pipelineName })
+      }
+      if (args.action === 'runs') {
+        return methods.pipelineRuns({ orgId: args.orgId, pipelineId: args.pipelineId, page: args.page, perPage: args.perPage })
+      }
+      if (args.action === 'detail') return methods.pipelineRun(args)
+      throw new Error('action 仅支持 list、runs 或 detail')
+    },
+  }))
+
+  ctx.tools.register(defineTool({
+    name: 'yunxiao_run_pipeline',
+    description: 'Trigger a real Yunxiao Flow pipeline run. Requires pipeline read/write permission; 403 means the account or token lacks permission. params is optional; omit it to use the pipeline defaults, or pass the JSON params object expected by the pipeline (branchModeBranchs, envs, runningBranchs, runningTags, comment, etc.). Only run a pipeline when the user has explicitly confirmed the target pipeline.',
+    parameters: {
+      pipelineId: { type: 'string', required: true },
+      params: { type: 'object', additionalProperties: true, description: 'Optional Flow run parameters object.' },
+      orgId: { type: 'string' },
+    },
+    output: { schema: { type: 'object', additionalProperties: true }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
+    execute: (args) => methods.runPipeline(args),
   }))
 }
