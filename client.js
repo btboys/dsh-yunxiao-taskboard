@@ -5,6 +5,15 @@ window.__ModuleLoader__.load({
     const { useEffect, useRef, useState } = React
     const h = React.createElement
     const SPACE_KEY = 'yunxiao.spaceId'
+    // 筛选也记住：优先级全局一份；负责人 userId 是项目维度的，按项目分开记（yunxiao.assignee.<spaceId>）
+    const PRIORITY_KEY = 'yunxiao.priority'
+    const ASSIGNEE_PREFIX = 'yunxiao.assignee.'
+    const ASSIGNEE_NAME_PREFIX = 'yunxiao.assigneeName.'
+    // 组织与类别也各自记住；搜索输入框是临时输入，不缓存
+    const ORG_KEY = 'yunxiao.orgId'
+    const CATEGORY_KEY = 'yunxiao.category'
+    const assigneeKey = (spaceId) => ASSIGNEE_PREFIX + spaceId
+    const assigneeNameKey = (spaceId) => ASSIGNEE_NAME_PREFIX + spaceId
     // 状态列颜色按名字取；云端改状态名就回落到默认灰
     const STATUS_COLORS = {
       待处理: '#b4791f', 待确认: '#b4791f', 再次打开: '#c2543f',
@@ -82,6 +91,19 @@ window.__ModuleLoader__.load({
         }
       }
       return next
+    }
+
+    // 负责人下拉要独立于当前筛选：项目成员全部进选项，避免恢复的负责人找不到 option
+    function mergeMemberOptions(known, members) {
+      return mergePeople(known, [{
+        cards: (members || []).map((member) => ({ assigneeId: member.id, assignee: member.name })),
+      }])
+    }
+
+    // 记住的负责人已不在选项里（如已退出项目）时补一个代表该筛选的选项，显示上次记住的名字
+    function assigneeOptionsWithFallback(people, savedId, savedName) {
+      if (!savedId || people.some((person) => person.id === savedId)) return people
+      return [{ id: savedId, name: savedName || savedId }, ...people]
     }
 
     // 版本文案优先级：升级完成 > 已升级待重启 > 有新版 > 当前版本
@@ -1082,12 +1104,15 @@ window.__ModuleLoader__.load({
       const dark = useHostTheme()
       const [projects, setProjects] = useState([])
       const [spaceId, setSpaceId] = useState(() => localStorage.getItem(SPACE_KEY) || '')
-      const [category, setCategory] = useState('Req')
+      const [category, setCategory] = useState(() => localStorage.getItem(CATEGORY_KEY) === 'Bug' ? 'Bug' : 'Req')
       const [draft, setDraft] = useState('')
       const [q, setQ] = useState('')
-      const [priority, setPriority] = useState('')
+      const [priority, setPriority] = useState(() => localStorage.getItem(PRIORITY_KEY) || '')
       const [tick, setTick] = useState(0)
-      const [assignee, setAssignee] = useState('')
+      const [assignee, setAssignee] = useState(() => {
+        const saved = localStorage.getItem(SPACE_KEY) || ''
+        return saved ? (localStorage.getItem(assigneeKey(saved)) || '') : ''
+      })
       const [people, setPeople] = useState([])
       const [columns, setColumns] = useState(null)
       const [error, setError] = useState(null)
@@ -1155,6 +1180,8 @@ window.__ModuleLoader__.load({
             const keep = current && list.some((item) => item.id === current)
             const next = keep ? current : (list[0]?.id || '')
             if (next) localStorage.setItem(SPACE_KEY, next)
+            // 项目换掉了（含首次恢复），负责人筛选跟着新项目读回
+            if (next !== current) switchAssignee(next)
             return next
           })
         }).catch((err) => { if (!stop) setError(err) })
@@ -1164,7 +1191,13 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         let stop = false
         rpc('organizations').then((data) => {
-          if (!stop) setOrgs(data)
+          if (stop) return
+          // 本地记住的组织优先：配置里没有、组织列表里存在才用，避免指到一个已退出的组织
+          const wanted = localStorage.getItem(ORG_KEY) || ''
+          if (wanted && !data.organizationId && data.organizations.some((org) => org.id === wanted)) {
+            data = { ...data, organizationId: wanted }
+          }
+          setOrgs(data)
         }).catch(() => {})
         return () => { stop = true }
       }, [])
@@ -1183,6 +1216,18 @@ window.__ModuleLoader__.load({
         return () => { stop = true }
       }, [spaceId, category, q, priority, assignee, tick, orgs.organizationId])
 
+      // 负责人选项来自项目成员，与当前筛选无关：记住的负责人即使筛选下没有卡片也能显示名字
+      useEffect(() => {
+        if (!spaceId) return
+        let stop = false
+        rpc('projectMembers', { spaceId, orgId: orgId || undefined }).then((members) => {
+          if (stop) return
+          if (peopleSpace.current !== spaceId) peopleSpace.current = spaceId
+          setPeople((known) => mergeMemberOptions(known, members))
+        }).catch(() => {})
+        return () => { stop = true }
+      }, [spaceId, orgId])
+
       // 看板数据的唯一写入口：写列 + 按项目累积负责人下拉选项（筛选后列表不能缩水）
       function applyBoard(board, boardSpaceId) {
         setColumns(board.columns)
@@ -1190,16 +1235,60 @@ window.__ModuleLoader__.load({
         peopleSpace.current = boardSpaceId
       }
 
-      // 负责人 userId 是项目维度的，换项目/组织/重建连接都要连筛选和选项一起清掉
+      function choosePriority(value) {
+        if (value) localStorage.setItem(PRIORITY_KEY, value)
+        else localStorage.removeItem(PRIORITY_KEY)
+        setPriority(value)
+      }
+
+      // 负责人筛选按项目各记一份，换项目互不覆盖
+      function chooseAssignee(value, targetSpace = spaceId) {
+        if (targetSpace) {
+          if (value) {
+            localStorage.setItem(assigneeKey(targetSpace), value)
+            // 记住名字：负责人退出项目后选项仍能显示上次的名字
+            const name = people.find((person) => person.id === value)?.name
+            if (name) localStorage.setItem(assigneeNameKey(targetSpace), name)
+          } else {
+            localStorage.removeItem(assigneeKey(targetSpace))
+            localStorage.removeItem(assigneeNameKey(targetSpace))
+          }
+        }
+        setAssignee(value)
+      }
+
+      // 换项目后读回该项目自己记住的负责人，没有就是「全部负责人」
+      function assigneeOf(nextSpace) {
+        return nextSpace ? (localStorage.getItem(assigneeKey(nextSpace)) || '') : ''
+      }
+
+      function switchAssignee(nextSpace) {
+        peopleSpace.current = ''
+        setPeople([])
+        setAssignee(assigneeOf(nextSpace))
+      }
+
+      // 负责人 userId 是项目维度的，换组织/重建连接先清空，落到具体项目后再读回该项目的筛选
       function resetAssigneeFilter() {
+        // 只清界面状态，不动 localStorage：旧项目记住的负责人要在切回来时仍在
         setAssignee('')
         peopleSpace.current = ''
         setPeople([])
       }
 
+      // 组织切换、设置重建最后都会落到 nextSpace，对齐成和 chooseSpace 一样的读回逻辑
+      function landAssignee(nextSpace) {
+        if (nextSpace) {
+          switchAssignee(nextSpace)
+          return assigneeOf(nextSpace)
+        }
+        resetAssigneeFilter()
+        return ''
+      }
+
       function chooseSpace(id) {
         localStorage.setItem(SPACE_KEY, id)
-        resetAssigneeFilter()
+        switchAssignee(id)
         setSpaceId(id)
       }
 
@@ -1263,6 +1352,7 @@ window.__ModuleLoader__.load({
       // 切换组织写回插件配置，会话里的 yunxiao 工具也跟着换组织
       async function chooseOrg(id) {
         if (!id || id === orgs.organizationId) return
+        localStorage.setItem(ORG_KEY, id)
         setLoading(true)
         setError(null)
         resetAssigneeFilter()
@@ -1281,6 +1371,7 @@ window.__ModuleLoader__.load({
           }
           localStorage.setItem(SPACE_KEY, next)
           setSpaceId(next)
+          landAssignee(next)
         } catch (err) {
           setLoading(false)
           setError(err)
@@ -1527,8 +1618,9 @@ window.__ModuleLoader__.load({
             return
           }
           setSpaceId(next)
+          const nextAssignee = landAssignee(next)
           // 本闭包里的 assignee 仍是旧值，重建后必须按无负责人筛选拉取
-          const board = await rpc('board', { spaceId: next, category, q, priority, assignee: '', orgId: activeOrg })
+          const board = await rpc('board', { spaceId: next, category, q, priority, assignee: nextAssignee, orgId: activeOrg })
           applyBoard(board, next)
           setError(board.columns?.length ? null : new Error('这个项目下没有可访问的工作项'))
         } catch (err) {
@@ -1539,6 +1631,8 @@ window.__ModuleLoader__.load({
       }
 
       const note = emptyText(error, columns, q, assignee)
+      const savedAssigneeName = assignee && spaceId ? (localStorage.getItem(assigneeNameKey(spaceId)) || '') : ''
+      const assigneeOptions = assigneeOptionsWithFallback(people, assignee, savedAssigneeName)
       const groups = []
       for (const col of columns || []) {
         let group = groups.find((row) => row.category === col.category)
@@ -1554,22 +1648,25 @@ window.__ModuleLoader__.load({
         h('header', { className: 'yx-bar' },
           h('div', { className: 'yx-i-brand' },
             h('h1', { className: 'yx-h1' }, '云效进度'),
-            projects.length ? h('select', {
-              className: 'yx-select', value: spaceId, 'aria-label': '项目', title: '切换项目',
-              onChange: (event) => chooseSpace(event.target.value),
-            },
-              projects.map((project) => h('option', { key: project.id, value: project.id }, project.name || project.code || project.id))) : null,
             orgs.organizations.length > 0 && orgs.edition !== 'region' ? h('select', {
               className: 'yx-select yx-i-org', value: orgs.organizationId, 'aria-label': '组织',
               title: orgs.error ? `组织列表读取失败：${orgs.error}` : '切换组织',
               onChange: (event) => chooseOrg(event.target.value),
             },
               orgs.organizationId ? null : h('option', { key: '__none', value: '' }, '选择组织'),
-              orgs.organizations.map((org) => h('option', { key: org.id, value: org.id }, org.name || org.id))) : null),
+              orgs.organizations.map((org) => h('option', { key: org.id, value: org.id }, org.name || org.id))) : null,
+            projects.length ? h('select', {
+              className: 'yx-select', value: spaceId, 'aria-label': '项目', title: '切换项目',
+              onChange: (event) => chooseSpace(event.target.value),
+            },
+              projects.map((project) => h('option', { key: project.id, value: project.id }, project.name || project.code || project.id))) : null),
           h('div', { className: 'yx-seg', role: 'group', 'aria-label': '工作项类型' },
             [['Req', '需求'], ['Bug', '缺陷']].map(([value, label]) => h('button', {
               key: value, type: 'button', 'aria-pressed': category === value,
-              onClick: () => setCategory(value),
+              onClick: () => {
+                localStorage.setItem(CATEGORY_KEY, value)
+                setCategory(value)
+              },
             }, label))),
           h('div', { className: 'yx-search-row' },
             h('label', { className: 'yx-search' },
@@ -1584,16 +1681,16 @@ window.__ModuleLoader__.load({
             h('button', { className: 'yx-more', type: 'button', onClick: () => setSheetOpen(true) }, '筛选')),
           h('select', {
             className: 'yx-select yx-i-filter', value: priority, 'aria-label': '优先级',
-            onChange: (event) => setPriority(event.target.value),
+            onChange: (event) => choosePriority(event.target.value),
           },
             h('option', { value: '' }, '全部优先级'),
             PRIORITIES.map((level) => h('option', { key: level.id, value: level.id }, level.label))),
           h('select', {
             className: 'yx-select yx-i-filter', value: assignee, 'aria-label': '负责人',
-            onChange: (event) => setAssignee(event.target.value),
+            onChange: (event) => chooseAssignee(event.target.value),
           },
             h('option', { value: '' }, '全部负责人'),
-            people.map((person) => h('option', { key: person.id, value: person.id }, person.name))),
+            assigneeOptions.map((person) => h('option', { key: person.id, value: person.id }, person.name))),
           h('div', { className: 'yx-actions' },
           h('span', { className: 'yx-total yx-i-total' }, `${totalCount} 项`),
           h('button', {
@@ -1668,12 +1765,6 @@ window.__ModuleLoader__.load({
         sheetOpen ? h('div', { className: 'yx-sheet', onClick: () => setSheetOpen(false) },
           h('div', { className: 'yx-sheet-panel', role: 'dialog', 'aria-modal': true, 'aria-label': '筛选', onClick: (event) => event.stopPropagation() },
             h('h2', null, '筛选'),
-            h('div', null,
-              h('label', { htmlFor: 'yx-sheet-space' }, '项目'),
-              h('select', {
-                id: 'yx-sheet-space', className: 'yx-select', value: spaceId,
-                onChange: (event) => chooseSpace(event.target.value),
-              }, projects.map((project) => h('option', { key: project.id, value: project.id }, project.name || project.code || project.id)))),
             orgs.organizations.length > 0 && orgs.edition !== 'region' ? h('div', null,
               h('label', { htmlFor: 'yx-sheet-org' }, '组织'),
               h('select', {
@@ -1683,10 +1774,16 @@ window.__ModuleLoader__.load({
                 orgs.organizationId ? null : h('option', { key: '__none', value: '' }, '选择组织'),
                 orgs.organizations.map((org) => h('option', { key: org.id, value: org.id }, org.name || org.id)))) : null,
             h('div', null,
+              h('label', { htmlFor: 'yx-sheet-space' }, '项目'),
+              h('select', {
+                id: 'yx-sheet-space', className: 'yx-select', value: spaceId,
+                onChange: (event) => chooseSpace(event.target.value),
+              }, projects.map((project) => h('option', { key: project.id, value: project.id }, project.name || project.code || project.id)))),
+            h('div', null,
               h('label', { htmlFor: 'yx-sheet-priority' }, '优先级'),
               h('select', {
                 id: 'yx-sheet-priority', className: 'yx-select', value: priority,
-                onChange: (event) => setPriority(event.target.value),
+                onChange: (event) => choosePriority(event.target.value),
               },
                 h('option', { value: '' }, '全部优先级'),
                 PRIORITIES.map((level) => h('option', { key: level.id, value: level.id }, level.label)))),
@@ -1694,10 +1791,10 @@ window.__ModuleLoader__.load({
               h('label', { htmlFor: 'yx-sheet-assignee' }, '负责人'),
               h('select', {
                 id: 'yx-sheet-assignee', className: 'yx-select', value: assignee,
-                onChange: (event) => setAssignee(event.target.value),
+                onChange: (event) => chooseAssignee(event.target.value),
               },
                 h('option', { value: '' }, '全部负责人'),
-                people.map((person) => h('option', { key: person.id, value: person.id }, person.name)))),
+                assigneeOptions.map((person) => h('option', { key: person.id, value: person.id }, person.name)))),
             h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 12, color: 'var(--m-muted)' } },
               h('span', null, '插件版本'),
               h(VersionBadge, { info: versionInfo, state: upgradeState, onUpgrade: upgradePlugin })),
@@ -1780,7 +1877,7 @@ window.__ModuleLoader__.load({
         }, Board))
       },
       // 纯函数单元测试入口；浏览器加载时由 module loader 忽略
-      __test: { isHtml, hasRichMedia, editPatch, markdownToHtml, commentKind, mergePeople, emptyText },
+      __test: { isHtml, hasRichMedia, editPatch, markdownToHtml, commentKind, mergePeople, mergeMemberOptions, assigneeOptionsWithFallback, emptyText },
     }
   },
 })

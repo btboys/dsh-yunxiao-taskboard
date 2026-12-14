@@ -16,7 +16,7 @@ const exported = captured.factory((name) => {
   if (name === 'react') return stubReact
   throw new Error(`unexpected module: ${name}`)
 })
-const { isHtml, hasRichMedia, editPatch, markdownToHtml, commentKind, mergePeople, emptyText } = exported.__test
+const { isHtml, hasRichMedia, editPatch, markdownToHtml, commentKind, mergePeople, mergeMemberOptions, assigneeOptionsWithFallback, emptyText } = exported.__test
 
 test('client edit patch only submits changed fields', () => {
   const detail = { subject: '旧标题', description: '旧描述' }
@@ -60,6 +60,25 @@ test('filtered empty board explains the assignee filter', () => {
   assert.equal(emptyText(null, [{ cards: [] }], '', 'u1'), '该负责人下暂无工作项')
   assert.equal(emptyText(null, [{ cards: [] }], 'EVXU-1', ''), '没有匹配的工作项')
   assert.equal(emptyText(null, [{ cards: [] }], '', ''), '这里还没有工作项')
+})
+
+test('assignee options include project members regardless of active filters', () => {
+  assert.deepEqual(mergeMemberOptions([{ id: 'u1', name: '梁鑫焱' }], [
+    { id: 'u1', name: '梁鑫焱' }, { id: 'u2', name: '张三' },
+  ]), [{ id: 'u1', name: '梁鑫焱' }, { id: 'u2', name: '张三' }])
+  assert.deepEqual(mergeMemberOptions(undefined, [{ id: 'u2', name: '张三' }]), [{ id: 'u2', name: '张三' }])
+})
+
+test('remembered assignee keeps a labeled option when no longer in the member list', () => {
+  const members = [{ id: 'u1', name: '梁鑫焱' }]
+  assert.equal(assigneeOptionsWithFallback(members, 'u1', '梁鑫焱'), members)
+  assert.deepEqual(assigneeOptionsWithFallback(members, 'u9', '旧负责人'), [
+    { id: 'u9', name: '旧负责人' }, { id: 'u1', name: '梁鑫焱' },
+  ])
+  assert.deepEqual(assigneeOptionsWithFallback(members, 'u9', ''), [
+    { id: 'u9', name: 'u9' }, { id: 'u1', name: '梁鑫焱' },
+  ])
+  assert.deepEqual(assigneeOptionsWithFallback(members, '', ''), members)
 })
 
 test('comment renderer prefers contentFormat and falls back to content sniffing', () => {
