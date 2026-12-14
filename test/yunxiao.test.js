@@ -150,7 +150,7 @@ test('status name match refuses zero or many', () => {
   assert.throws(() => matchStatus([...statuses, { id: '3', name: '开发中' }], '开发中'), /候选/)
 })
 
-import { createClient, listOrganizations, mediaKind } from '../server/yunxiao.js'
+import { createClient, flowCapabilityFromError, listOrganizations, mediaKind } from '../server/yunxiao.js'
 
 function fakeFetch(routes) {
   const calls = []
@@ -645,4 +645,137 @@ test('comments rewrite embedded images to anonymous oss urls', async () => {
   assert.match(comments[0].content, /https:\/\/oss\.example\/comment\.png/)
   assert.ok(!comments[0].content.includes('devops.aliyun.com'))
   assert.ok(calls.some((call) => call.url.endsWith('/workitems/wid/files/f1')))
+})
+
+test('flow endpoints support both editions', () => {
+  const center = resolveConnection({ token: 'cfg', organizationId: 'org' }, {})
+  assert.equal(center.flowPipelines, 'https://openapi-rdc.aliyuncs.com/oapi/v1/flow/organizations/org/pipelines')
+  assert.equal(center.flowPipelineRuns('p/1'), 'https://openapi-rdc.aliyuncs.com/oapi/v1/flow/organizations/org/pipelines/p%2F1/runs')
+  assert.equal(center.flowPipelineRun('p1', 'r1'), 'https://openapi-rdc.aliyuncs.com/oapi/v1/flow/organizations/org/pipelines/p1/runs/r1')
+  const region = resolveConnection({ token: 'cfg', edition: 'region', baseUrl: 'https://region.example' }, {})
+  assert.equal(region.flowPipelines, 'https://region.example/oapi/v1/flow/pipelines')
+  assert.equal(region.flowPipelineRuns('p1'), 'https://region.example/oapi/v1/flow/pipelines/p1/runs')
+  assert.equal(region.flowPipelineRun('p1', 'r1'), 'https://region.example/oapi/v1/flow/pipelines/p1/runs/r1')
+})
+
+test('pipelines list maps the documented Flow fields', async () => {
+  const { fetch, calls } = fakeFetch([{
+    match: '/oapi/v1/flow/organizations/o/pipelines?',
+    json: [{ pipelineId: 101, pipelineName: '前端发布', createTime: 1700000000000, createAccountId: 'u1' }],
+    headers: { 'x-total': '1' },
+  }])
+  const client = createClient({ token: 't', organizationId: 'o' }, { fetch, env: {} })
+  const result = await client.pipelines({ page: 1, perPage: 30 })
+  assert.deepEqual(result, {
+    items: [{ pipelineId: '101', pipelineName: '前端发布', createTime: 1700000000000, createAccountId: 'u1' }],
+    total: 1,
+    page: 1,
+    perPage: 30,
+  })
+  assert.equal(calls[0].url, 'https://openapi-rdc.aliyuncs.com/oapi/v1/flow/organizations/o/pipelines?page=1&perPage=30')
+  assert.equal(calls[0].init.method, 'GET')
+})
+
+test('pipeline runs enrich missing status from GetPipelineRun', async () => {
+  const { fetch, calls } = fakeFetch([
+    { match: '/pipelines/101/runs/9', json: {
+      pipelineRunId: 9, pipelineId: 101, status: 'SUCCESS', startTime: 1000, endTime: 2000, triggerMode: 1, stages: [],
+    } },
+    { match: '/pipelines/101/runs?', json: [
+      { pipelineRunId: 9, pipelineId: 101, startTime: 1000, endTime: 2000, triggerMode: 1, creatorAccountId: 'u1' },
+    ], headers: { 'x-total': '1' } },
+  ])
+  const client = createClient({ token: 't', organizationId: 'o' }, { fetch, env: {} })
+  const result = await client.pipelineRuns({ pipelineId: '101', page: 1, perPage: 10 })
+  assert.deepEqual(result, {
+    items: [{
+      pipelineRunId: '9', pipelineId: '101', status: 'SUCCESS', startTime: 1000, endTime: 2000,
+      triggerMode: 1, creatorAccountId: 'u1',
+    }],
+    total: 1,
+    page: 1,
+    perPage: 10,
+  })
+  assert.ok(calls.some((call) => call.url.endsWith('/pipelines/101/runs/9')))
+})
+
+test('pipeline run detail normalizes stages and jobs', async () => {
+  const { fetch } = fakeFetch([{ match: '/pipelines/101/runs/9', json: {
+    pipelineRunId: 9, pipelineId: 101, status: 'RUNNING', startTime: 1000, endTime: 0, triggerMode: 1,
+    stages: [{
+      index: 'Group0-Stage0',
+      name: '构建',
+      stageInfo: {
+        status: 'RUNNING', startTime: 1100, endTime: 0,
+        jobs: [{ id: 21212, name: '编译', status: 'SUCCESS', startTime: 1200, endTime: 1300, runnerStatus: 'ONLINE' }],
+      },
+    }],
+  } }])
+  const client = createClient({ token: 't', organizationId: 'o' }, { fetch, env: {} })
+  assert.deepEqual(await client.pipelineRun({ pipelineId: '101', pipelineRunId: '9' }), {
+    pipelineRunId: '9', pipelineId: '101', status: 'RUNNING', startTime: 1000, endTime: null,
+    triggerMode: 1, creatorAccountId: '',
+    stages: [{
+      index: 'Group0-Stage0', name: '构建', status: 'RUNNING', startTime: 1100, endTime: null,
+      jobs: [{ id: '21212', name: '编译', status: 'SUCCESS', startTime: 1200, endTime: 1300, runnerStatus: 'ONLINE' }],
+    }],
+  })
+})
+
+test('running a pipeline posts JSON params and returns the run id', async () => {
+  const { fetch, calls } = fakeFetch([{ match: '/pipelines/101/runs', method: 'POST', json: 77 }])
+  const client = createClient({ token: 't', organizationId: 'o' }, { fetch, env: {} })
+  assert.deepEqual(await client.runPipeline({ pipelineId: '101', params: { envs: { ENV: 'test' } } }), {
+    pipelineId: '101', pipelineRunId: '77',
+  })
+  assert.equal(calls[0].init.method, 'POST')
+  assert.deepEqual(calls[0].body, { params: '{"envs":{"ENV":"test"}}' })
+  await assert.rejects(client.runPipeline({ pipelineId: '101', params: [] }), /JSON 对象/)
+  await assert.rejects(client.runPipeline({ pipelineId: '101', params: '{bad' }), /JSON/)
+  assert.equal(calls.length, 1)
+})
+
+test('pipeline run permission errors keep the HTTP status', async () => {
+  const { fetch } = fakeFetch([{ match: '/pipelines/101/runs', method: 'POST', status: 403, json: { errorMessage: 'denied' } }])
+  const client = createClient({ token: 't', organizationId: 'o' }, { fetch, env: {} })
+  await assert.rejects(client.runPipeline({ pipelineId: '101' }), (error) => {
+    assert.equal(error.status, 403)
+    assert.match(error.message, /权限|denied/)
+    return true
+  })
+})
+
+test('pipeline list permission errors keep the HTTP status', async () => {
+  const { fetch } = fakeFetch([{ match: '/flow/organizations/o/pipelines?', status: 403, json: { errorCode: 'Forbidden', errorMessage: 'denied' } }])
+  const client = createClient({ token: 't', organizationId: 'o' }, { fetch, env: {} })
+  await assert.rejects(client.pipelines(), (error) => {
+    assert.equal(error.status, 403)
+    assert.equal(error.errorCode, 'Forbidden')
+    return true
+  })
+})
+
+test('flow capability check distinguishes denied from transient failures', () => {
+  const denied = Object.assign(new Error('denied'), { status: 403 })
+  assert.deepEqual(flowCapabilityFromError(denied), {
+    available: false, provisional: false, error: '当前云效账号或令牌没有流水线权限',
+  })
+  assert.deepEqual(flowCapabilityFromError(Object.assign(new Error('未授权'), { status: 401 })), {
+    available: false, provisional: false, error: '当前云效账号或令牌没有流水线权限',
+  })
+  assert.deepEqual(flowCapabilityFromError(Object.assign(new Error('rate limited'), { status: 429 })), {
+    available: true, provisional: true, error: 'rate limited',
+  })
+  assert.deepEqual(flowCapabilityFromError(new Error('')), {
+    available: true, provisional: true, error: '读取流水线权限失败',
+  })
+})
+
+test('running a pipeline without params posts an empty body', async () => {
+  const { fetch, calls } = fakeFetch([{ match: '/pipelines/101/runs', method: 'POST', json: 88 }])
+  const client = createClient({ token: 't', organizationId: 'o' }, { fetch, env: {} })
+  assert.deepEqual(await client.runPipeline({ pipelineId: '101' }), {
+    pipelineId: '101', pipelineRunId: '88',
+  })
+  assert.deepEqual(calls[0].body, {})
 })

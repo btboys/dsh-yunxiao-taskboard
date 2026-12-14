@@ -6,9 +6,9 @@ function pick(configValue, envValue) {
   return typeof envValue === 'string' ? envValue.trim() : ''
 }
 
-export function resolveConnection(config = {}, env = process.env) {
+export function resolveConnection(config = {}, env = process.env, { requireToken = true } = {}) {
   const token = pick(config.token, env.YUNXIAO_API_KEY)
-  if (!token) throw new Error('未配置云效令牌')
+  if (requireToken && !token) throw new Error('未配置云效令牌')
   const organizationId = pick(config.organizationId, env.YUNXIAO_ORG_ID)
   const edition = pick(config.edition, '') || (organizationId ? 'center' : 'region')
   if (edition !== 'center' && edition !== 'region') throw new Error('edition 只能是 center 或 region')
@@ -17,6 +17,9 @@ export function resolveConnection(config = {}, env = process.env) {
   const root = edition === 'center'
     ? `${baseUrl}/oapi/v1/projex/organizations/${encodeURIComponent(organizationId)}`
     : `${baseUrl}/oapi/v1/projex`
+  const flowRoot = edition === 'center'
+    ? `${baseUrl}/oapi/v1/flow/organizations/${encodeURIComponent(organizationId)}`
+    : `${baseUrl}/oapi/v1/flow`
   return {
     token,
     organizationId,
@@ -41,5 +44,8 @@ export function resolveConnection(config = {}, env = process.env) {
     codeupRepositories: edition === 'center'
       ? `${baseUrl}/oapi/v1/codeup/organizations/${encodeURIComponent(organizationId)}/repositories`
       : `${baseUrl}/oapi/v1/codeup/repositories`,
+    flowPipelines: `${flowRoot}/pipelines`,
+    flowPipelineRuns: (id) => `${flowRoot}/pipelines/${encodeURIComponent(id)}/runs`,
+    flowPipelineRun: (pipelineId, runId) => `${flowRoot}/pipelines/${encodeURIComponent(pipelineId)}/runs/${encodeURIComponent(runId)}`,
   }
 }

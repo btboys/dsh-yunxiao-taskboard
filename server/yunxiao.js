@@ -1,12 +1,13 @@
 import { resolveConnection } from './config.js'
 import { cardOf, descriptionHtml, detailOf, matchStatus, repoIdOf, searchBody, statusForPhase, trimParam } from './board.js'
+import { createAuthProvider, createAuthorizedFetch } from './auth.js'
 
 // 组织列表挂在 platform 根下，不在某个组织的 projex 路径里；借用 region 连接只为拿令牌和域名，无需组织 ID
-export async function listOrganizations(config = {}, { fetch, env } = {}) {
-  const connection = resolveConnection({ ...config, edition: 'region' }, env)
-  const response = await fetch(`${connection.baseUrl}/oapi/v1/platform/organizations`, {
-    headers: { 'x-yunxiao-token': connection.token },
-  })
+export async function listOrganizations(config = {}, { fetch: fetchImpl = fetch, env, oauth = null } = {}) {
+  const connection = resolveConnection({ ...config, edition: 'region' }, env, { requireToken: !oauth })
+  const provider = createAuthProvider({ oauth, baseUrl: connection.baseUrl, patToken: connection.token })
+  const request = createAuthorizedFetch({ fetchImpl, provider })
+  const response = await request(`${connection.baseUrl}/oapi/v1/platform/organizations`)
   const text = await response.text()
   const json = text ? JSON.parse(text) : {}
   if (!response.ok) throw new Error(json.errorMessage || `云效请求失败 ${response.status}`)
@@ -32,17 +33,96 @@ export function mediaKind(name) {
   return 'file'
 }
 
-export function createClient(config, { fetch, env } = {}) {
-  const connection = resolveConnection(config, env)
+export function flowCapabilityFromError(error) {
+  if (error?.status === 401 || error?.status === 403) {
+    return { available: false, provisional: false, error: '当前云效账号或令牌没有流水线权限' }
+  }
+  return {
+    available: true,
+    provisional: true,
+    error: error?.message || '读取流水线权限失败',
+  }
+}
+
+function flowItems(json, keys) {
+  if (Array.isArray(json)) return json
+  if (json && typeof json === 'object') {
+    for (const key of keys) if (Array.isArray(json[key])) return json[key]
+  }
+  return []
+}
+
+function flowStatus(value) {
+  return typeof value === 'string' ? value.trim().toUpperCase() : ''
+}
+
+function numericOrNull(value) {
+  if (value === undefined || value === null || value === '') return null
+  const number = Number(value)
+  return Number.isFinite(number) && number > 0 ? number : null
+}
+
+function triggerModeOf(value) {
+  if (value === undefined || value === null || value === '') return null
+  const number = Number(value)
+  return Number.isFinite(number) ? number : null
+}
+
+function flowRunOf(item, fallbackPipelineId = '', fallbackRunId = '') {
+  const id = item?.pipelineRunId ?? item?.runId ?? item?.id ?? fallbackRunId
+  return {
+    pipelineRunId: id === undefined || id === null || id === '' ? '' : String(id),
+    pipelineId: String(item?.pipelineId ?? fallbackPipelineId ?? ''),
+    status: flowStatus(item?.status ?? item?.pipelineStatus ?? item?.runStatus),
+    startTime: numericOrNull(item?.startTime ?? item?.createTime),
+    endTime: numericOrNull(item?.endTime),
+    triggerMode: triggerModeOf(item?.triggerMode),
+    creatorAccountId: String(item?.creatorAccountId ?? ''),
+  }
+}
+
+function flowRunDetailOf(item, pipelineId, runId) {
+  const base = flowRunOf(item, pipelineId, runId)
+  const stages = (Array.isArray(item?.stages) ? item.stages : []).map((stage, index) => {
+    const info = stage?.stageInfo && typeof stage.stageInfo === 'object' ? stage.stageInfo : {}
+    const jobs = Array.isArray(info.jobs) ? info.jobs : (Array.isArray(stage?.jobs) ? stage.jobs : [])
+    return {
+      index: String(stage?.index ?? `stage-${index}`),
+      name: String(stage?.name ?? info.name ?? ''),
+      status: flowStatus(stage?.status ?? info.status),
+      startTime: numericOrNull(stage?.startTime ?? info.startTime),
+      endTime: numericOrNull(stage?.endTime ?? info.endTime),
+      jobs: jobs.map((job) => ({
+        id: job?.id === undefined || job?.id === null ? '' : String(job.id),
+        name: String(job?.name ?? ''),
+        status: flowStatus(job?.status),
+        startTime: numericOrNull(job?.startTime),
+        endTime: numericOrNull(job?.endTime),
+        runnerStatus: flowStatus(job?.runnerStatus),
+      })),
+    }
+  })
+  return { ...base, stages }
+}
+
+export function createClient(config, { fetch: fetchImpl = fetch, env, oauth = null } = {}) {
+  const connection = resolveConnection(config, env, { requireToken: !oauth })
+  const provider = createAuthProvider({ oauth, baseUrl: connection.baseUrl, patToken: connection.token })
+  const authorizedFetch = createAuthorizedFetch({ fetchImpl, provider })
   async function request(url, { method = 'GET', body } = {}) {
-    const response = await fetch(url, {
+    const response = await authorizedFetch(url, {
       method,
-      headers: { 'x-yunxiao-token': connection.token, 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body),
     })
     const text = await response.text()
     const json = text ? JSON.parse(text) : {}
-    if (!response.ok) throw new Error(json.errorMessage || `云效请求失败 ${response.status}`)
+    if (!response.ok) {
+      const error = new Error(json.errorMessage || json.message || `云效请求失败 ${response.status}`)
+      error.status = response.status
+      error.errorCode = json.errorCode || json.error || json.code || ''
+      throw error
+    }
     return { json, total: Number(response.headers.get('x-total') || 0) }
   }
   async function search(body) {
@@ -191,12 +271,111 @@ export function createClient(config, { fetch, env } = {}) {
     const { json, total } = await search(searchBody({ ...query, status: status.id, page }))
     return { id: status.id, label: status.name, category: query.category, total, cards: json.map(cardOf) }
   }
+  async function pipelineDetail(pipelineId, pipelineRunId) {
+    const { json } = await request(connection.flowPipelineRun(String(pipelineId), String(pipelineRunId)))
+    return flowRunDetailOf(json, pipelineId, pipelineRunId)
+  }
+  async function pipelines({ page = 1, perPage = 30, pipelineName = '' } = {}) {
+    const currentPage = Math.max(1, Number.parseInt(page, 10) || 1)
+    const size = Math.min(30, Math.max(1, Number.parseInt(perPage, 10) || 30))
+    const url = new URL(connection.flowPipelines)
+    url.searchParams.set('page', String(currentPage))
+    url.searchParams.set('perPage', String(size))
+    const name = trimParam(pipelineName)
+    if (name) url.searchParams.set('pipelineName', name)
+    const { json, total } = await request(url.toString())
+    const items = flowItems(json, ['pipelines', 'items', 'data'])
+      .map((item) => ({
+        pipelineId: String(item?.pipelineId ?? item?.id ?? ''),
+        pipelineName: String(item?.pipelineName ?? item?.name ?? ''),
+        createTime: numericOrNull(item?.createTime),
+        createAccountId: String(item?.createAccountId ?? ''),
+      }))
+      .filter((item) => item.pipelineId)
+    return { items, total: total || items.length, page: currentPage, perPage: size }
+  }
+  async function pipelineRuns({ pipelineId, page = 1, perPage = 10 } = {}) {
+    if (!pipelineId) throw new Error('缺少流水线 ID')
+    const currentPage = Math.max(1, Number.parseInt(page, 10) || 1)
+    const size = Math.min(30, Math.max(1, Number.parseInt(perPage, 10) || 10))
+    const url = new URL(connection.flowPipelineRuns(String(pipelineId)))
+    url.searchParams.set('page', String(currentPage))
+    url.searchParams.set('perPage', String(size))
+    const { json, total } = await request(url.toString())
+    const raw = flowItems(json, ['pipelineRuns', 'runs', 'items', 'data'])
+    const items = await Promise.all(raw.map(async (item) => {
+      const run = flowRunOf(item, String(pipelineId))
+      if (!run.pipelineRunId || run.status) return run
+      try {
+        const detail = await pipelineDetail(pipelineId, run.pipelineRunId)
+        return {
+          ...run,
+          status: detail.status || run.status,
+          startTime: run.startTime ?? detail.startTime,
+          endTime: run.endTime ?? detail.endTime,
+          triggerMode: run.triggerMode ?? detail.triggerMode,
+          creatorAccountId: run.creatorAccountId || detail.creatorAccountId,
+        }
+      } catch {
+        return run
+      }
+    }))
+    const visible = items.filter((item) => item.pipelineRunId)
+    return { items: visible, total: total || visible.length, page: currentPage, perPage: size }
+  }
+  async function pipelineRun({ pipelineId, pipelineRunId } = {}) {
+    if (!pipelineId) throw new Error('缺少流水线 ID')
+    if (!pipelineRunId) throw new Error('缺少流水线运行 ID')
+    return pipelineDetail(pipelineId, pipelineRunId)
+  }
+  async function runPipeline({ pipelineId, params } = {}) {
+    if (!pipelineId) throw new Error('缺少流水线 ID')
+    let runParams = null
+    if (params !== undefined && params !== null && !(typeof params === 'string' && params.trim() === '')) {
+      let parsed = params
+      if (typeof params === 'string') {
+        try {
+          parsed = JSON.parse(params)
+        } catch {
+          throw new Error('运行参数必须是合法的 JSON 对象')
+        }
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('运行参数必须是 JSON 对象')
+      }
+      runParams = parsed
+    }
+    let json
+    try {
+      ({ json } = await request(connection.flowPipelineRuns(String(pipelineId)), {
+        method: 'POST',
+        body: runParams ? { params: JSON.stringify(runParams) } : {},
+      }))
+    } catch (error) {
+      if (error?.status === 403) {
+        const denied = new Error('没有运行流水线的权限，请确认云效账号或令牌具备流水线读写权限')
+        denied.status = 403
+        denied.errorCode = error.errorCode || ''
+        throw denied
+      }
+      throw error
+    }
+    const id = typeof json === 'number' || typeof json === 'string'
+      ? String(json)
+      : (json?.pipelineRunId ?? json?.id ?? '')
+    if (!id) throw new Error('云效未返回流水线运行 ID，无法确认是否触发成功')
+    return { pipelineId: String(pipelineId), pipelineRunId: String(id) }
+  }
   return {
     projectMembers,
     workitemTypes,
     createWorkitem,
     updateWorkitem,
     comments,
+    pipelines,
+    pipelineRuns,
+    pipelineRun,
+    runPipeline,
     projects: async () => {
       const { json } = await request(connection.projectsSearch, { method: 'POST', body: { page: 1, perPage: 50 } })
       return json.map((p) => ({ id: p.id, name: p.name, code: p.customCode }))
@@ -283,7 +462,7 @@ export function createClient(config, { fetch, env } = {}) {
         url = (await request(`${connection.workitem(wid)}/files/${encodeURIComponent(fileId)}`)).json.url ?? null
       } catch {}
       if (!url) throw new Error('附件地址不可用，可能已被删除或没有下载权限')
-      const response = await fetch(url)
+      const response = await fetchImpl(url)
       if (!response.ok) throw new Error(`附件下载失败 (HTTP ${response.status})`)
       return {
         body: response.body,
