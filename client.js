@@ -413,14 +413,75 @@ window.__ModuleLoader__.load({
       return `${(bytes / 1024 / 1024).toFixed(1)} MB`
     }
 
-    // 富文本编辑器只把排版标签发出去；空白段落视为没有描述
+    // 描述里粘贴的图片先存成浏览器临时地址，提交时上传云效换成永久嵌入地址
+    const INLINE_IMAGE_PREFIX = 'https://yx-inline.invalid/'
+
+    // 富文本编辑器只把排版标签发出去；空白段落视为没有描述，图片/表格等媒体算有内容
     function htmlIsEmpty(html) {
-      const text = String(html ?? '')
+      const source = String(html ?? '')
+      if (/<(img|hr|table|video|iframe)\b/i.test(source)) return false
+      const text = source
         .replace(/<br\s*\/?>/gi, ' ')
         .replace(/<[^>]*>/g, ' ')
         .replace(/&nbsp;|&#160;/gi, ' ')
         .trim()
       return !text
+    }
+
+    function inlineImageIdOf(src) {
+      const value = String(src ?? '')
+      return value.startsWith(INLINE_IMAGE_PREFIX) ? value.slice(INLINE_IMAGE_PREFIX.length) : ''
+    }
+
+    function escapeHtmlText(text) {
+      return String(text ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]))
+    }
+
+    function embedSrcOf(html) {
+      const match = /<img\b[^>]*\bsrc=["']([^"']+)["']/i.exec(String(html ?? ''))
+      return match ? match[1] : ''
+    }
+
+    // 富文本里的粘贴图片不能直接提交（blob:/data: 地址云效打不开）：先换成占位地址再消毒，
+    // 返回待上传的图片列表，上传成功后把占位地址替换成云效的永久嵌入地址。
+    function prepareDescription(html, files) {
+      const source = String(html ?? '')
+      if (!source) return { html: '', images: [] }
+      const doc = new DOMParser().parseFromString(`<div>${source}</div>`, 'text/html')
+      const images = []
+      const seen = new Set()
+      for (const image of doc.querySelectorAll('img[data-yx-inline-id]')) {
+        const id = image.getAttribute('data-yx-inline-id') || ''
+        const file = files?.get?.(id)
+        if (!file) { image.remove(); continue }
+        image.setAttribute('src', `${INLINE_IMAGE_PREFIX}${id}`)
+        image.removeAttribute('data-yx-inline-id')
+        if (!seen.has(id)) {
+          seen.add(id)
+          images.push({ id, file })
+        }
+      }
+      return { html: sanitizeHtml(doc.body.innerHTML), images }
+    }
+
+    function stripInlineImages(html) {
+      const doc = new DOMParser().parseFromString(`<div>${html}</div>`, 'text/html')
+      for (const image of doc.querySelectorAll('img')) {
+        if (inlineImageIdOf(image.getAttribute('src'))) image.remove()
+      }
+      return doc.body.innerHTML
+    }
+
+    function replaceInlineImages(html, urls) {
+      const doc = new DOMParser().parseFromString(`<div>${html}</div>`, 'text/html')
+      for (const image of doc.querySelectorAll('img')) {
+        const id = inlineImageIdOf(image.getAttribute('src'))
+        if (!id) continue
+        const url = urls.get(id)
+        if (url) image.setAttribute('src', url)
+        else image.remove()
+      }
+      return doc.body.innerHTML
     }
 
     // 选择附件：去重、数量上限和单文件上限都在这里统一判断，返回可直接展示的错误
@@ -490,12 +551,19 @@ window.__ModuleLoader__.load({
     ]
 
     // 轻量富文本：contentEditable + 浏览器原生编辑命令，不引入编辑器依赖
-    function RichTextEditor({ onChange, onFiles, placeholder }) {
+    function RichTextEditor({ onChange, onInlineImage, placeholder }) {
       const editorRef = useRef(null)
       const savedRange = useRef(null)
+      const objectUrls = useRef([])
       const [linkOpen, setLinkOpen] = useState(false)
       const [linkUrl, setLinkUrl] = useState('')
       const [linkError, setLinkError] = useState('')
+
+      // 弹窗关闭时释放粘贴图片的临时地址
+      useEffect(() => () => {
+        for (const url of objectUrls.current) URL.revokeObjectURL(url)
+        objectUrls.current = []
+      }, [])
 
       function run(command, value) {
         const editor = editorRef.current
@@ -533,9 +601,8 @@ window.__ModuleLoader__.load({
         }
         editor.focus()
         if (!selection || selection.isCollapsed) {
-          const escapeHtml = (text) => String(text).replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]))
           // 没有选中文本时插入一个可点击的链接文本，而不是无声失败
-          document.execCommand('insertHTML', false, `<a href="${escapeHtml(url)}">${escapeHtml(url)}</a>`)
+          document.execCommand('insertHTML', false, `<a href="${escapeHtmlText(url)}">${escapeHtmlText(url)}</a>`)
         } else {
           document.execCommand('createLink', false, url)
         }
@@ -590,12 +657,22 @@ window.__ModuleLoader__.load({
           'aria-label': '描述',
           'data-placeholder': placeholder || '填写描述…',
           onInput: (event) => onChange(event.currentTarget.innerHTML),
-          // 粘贴截图时直接收进附件列表，避免 data: 图片进不了云效
+          // 粘贴截图直接在描述里排版；附件列表只放单独选择或拖入的文件
           onPaste: (event) => {
-            const files = Array.from(event.clipboardData?.files || [])
-            if (!files.length || !onFiles) return
+            const files = Array.from(event.clipboardData?.files || []).filter((file) => String(file.type || '').startsWith('image/'))
+            if (!files.length || !onInlineImage) return
             event.preventDefault()
-            onFiles(files)
+            const editor = editorRef.current
+            if (!editor) return
+            editor.focus()
+            for (const file of files) {
+              const id = globalThis.crypto?.randomUUID?.() || `img-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+              if (!onInlineImage(id, file)) continue
+              const url = URL.createObjectURL(file)
+              objectUrls.current.push(url)
+              document.execCommand('insertHTML', false, `<img src="${url}" data-yx-inline-id="${id}" alt="${escapeHtmlText(file.name)}">`)
+            }
+            onChange(editor.innerHTML)
           },
         }))
     }
@@ -1503,6 +1580,7 @@ window.__ModuleLoader__.load({
 .yx-rte-body pre{margin:8px 0;padding:8px 10px;background:var(--m-bg);border:1px solid var(--m-line-soft);border-radius:6px;overflow-x:auto;font:12.5px/1.55 ui-monospace,Menlo,monospace}
 .yx-rte-body ul,.yx-rte-body ol{margin:4px 0 8px;padding-left:22px}
 .yx-rte-body a{color:var(--m-link)}
+.yx-rte-body img{max-width:100%;height:auto;border-radius:6px;display:block;margin:6px 0}
 .yx-attach-list{display:flex;flex-direction:column;gap:5px;margin-bottom:6px}
 .yx-attach-item{display:flex;align-items:center;gap:8px;border:1px solid var(--m-line-soft);border-radius:7px;padding:6px 9px;background:var(--m-bg)}
 .yx-attach-name{flex:1;min-width:0;font-size:12.5px;word-break:break-all}
@@ -1976,6 +2054,8 @@ window.__ModuleLoader__.load({
       const [uploadProgress, setUploadProgress] = useState(null)
       const [createTone, setCreateTone] = useState('ok')
       const attachInputRef = useRef(null)
+      // 描述里的粘贴图片：id → File，提交时按 id 上传并替换占位地址
+      const inlineImagesRef = useRef(new Map())
       const [members, setMembers] = useState([])
       const [workitemTypes, setWorkitemTypes] = useState([])
       const [typesLoading, setTypesLoading] = useState(false)
@@ -2160,6 +2240,7 @@ window.__ModuleLoader__.load({
         setCreateFiles([])
         setAttachError('')
         setUploadProgress(null)
+        inlineImagesRef.current = new Map()
         setMembers([])
         setWorkitemTypes([])
         setTypesError('')
@@ -2215,16 +2296,32 @@ window.__ModuleLoader__.load({
         setAttachError('')
       }
 
+      // 描述里的粘贴图片：只接受图片且限制单文件大小；通过后由编辑器插入预览
+      function acceptInlineImage(id, file) {
+        if (!id || !file?.type?.startsWith('image/')) return false
+        if (file.size > MAX_ATTACHMENT_BYTES) {
+          setCreateError(`图片 ${file.name} 超过 ${Math.round(MAX_ATTACHMENT_BYTES / 1024 / 1024)} MB，无法插入描述`)
+          return false
+        }
+        inlineImagesRef.current.set(id, file)
+        setCreateError('')
+        return true
+      }
+
       async function submitCreate() {
         if (creating) return
         setCreating(true)
         setCreateError('')
         setCreateResult('')
         setCreateTone('ok')
+        setUploadProgress(null)
+        let created = null
         try {
-          const html = sanitizeHtml(createForm.descriptionHtml || '')
-          const description = htmlIsEmpty(html) ? '' : html
-          const result = await rpc('createWorkitem', {
+          const prepared = prepareDescription(createForm.descriptionHtml || '', inlineImagesRef.current)
+          // 创建时先不放占位图片地址，等图片上传换成永久地址后再整体写回描述
+          const firstHtml = prepared.images.length ? stripInlineImages(prepared.html) : prepared.html
+          const description = htmlIsEmpty(firstHtml) ? '' : firstHtml
+          created = await rpc('createWorkitem', {
             spaceId,
             category,
             workitemTypeId: createForm.workitemTypeId,
@@ -2233,29 +2330,66 @@ window.__ModuleLoader__.load({
             ...(description ? { description, formatType: 'RICHTEXT' } : {}),
             orgId,
           })
-          // 工作项已创建；附件逐个补传，失败只报告文件，不重试创建
+          // 工作项已创建：之后任何失败都只报告在该工作项上，绝不重发创建
           const failures = []
+          const label = created.serialNumber || created.id
+          let descriptionSaved = false
+          if (prepared.images.length) {
+            const urls = new Map()
+            for (const [index, image] of prepared.images.entries()) {
+              setUploadProgress({ stage: '描述图片', done: index, total: prepared.images.length })
+              try {
+                const stored = await uploadAttachmentFile(created.id, image.file, orgId)
+                const url = stored?.embedUrl || embedSrcOf(stored?.embedHtml)
+                if (url) urls.set(image.id, url)
+                else failures.push(`描述图片 ${image.file.name} 未返回嵌入地址`)
+              } catch (err) {
+                failures.push(`描述图片 ${image.file.name}：${err.message}`)
+              }
+            }
+            const finalHtml = replaceInlineImages(prepared.html, urls)
+            if (htmlIsEmpty(finalHtml)) {
+              if (urls.size) failures.push('描述图片已上传，但描述内容为空，未写回')
+            } else {
+              try {
+                await rpc('updateWorkitem', { id: created.id, description: finalHtml, formatType: 'RICHTEXT', orgId })
+                descriptionSaved = true
+              } catch (err) {
+                failures.push(`描述保存失败：${err.message}`)
+              }
+            }
+          }
+          // 附件列表是独立附件，和描述内联图片互不影响
           for (const [index, file] of createFiles.entries()) {
-            setUploadProgress({ done: index, total: createFiles.length })
+            setUploadProgress({ stage: '附件', done: index, total: createFiles.length })
             try {
-              await uploadAttachmentFile(result.id, file, orgId)
+              await uploadAttachmentFile(created.id, file, orgId)
             } catch (err) {
               failures.push(`${file.name}：${err.message}`)
             }
           }
-          const label = result.serialNumber || result.id
           if (failures.length) {
             setCreateTone('error')
-            setCreateResult(`已创建 ${label}，但 ${failures.length} 个附件上传失败：${failures.join('；')}`)
+            setCreateResult(`已创建 ${label}，但 ${failures.length} 项处理失败：${failures.join('；')}`)
           } else {
-            setCreateResult(`已创建 ${label}${createFiles.length ? `，已上传 ${createFiles.length} 个附件` : ''}`)
+            const uploaded = []
+            if (descriptionSaved) uploaded.push(`${prepared.images.length} 张描述图片`)
+            if (createFiles.length) uploaded.push(`${createFiles.length} 个附件`)
+            setCreateResult(`已创建 ${label}${uploaded.length ? `，已上传 ${uploaded.join('、')}` : ''}`)
           }
           setCreateOpen(false)
           setCreateFiles([])
           setUploadProgress(null)
           setTick((value) => value + 1)
         } catch (err) {
-          setCreateError(err.message)
+          if (!created) {
+            setCreateError(err.message)
+          } else {
+            setCreateTone('error')
+            setCreateResult(`已创建 ${created.serialNumber || created.id}，但后续处理失败：${err.message}`)
+            setCreateOpen(false)
+            setTick((value) => value + 1)
+          }
         } finally {
           setCreating(false)
           setUploadProgress(null)
@@ -2761,7 +2895,7 @@ window.__ModuleLoader__.load({
             ['插件能力', '按状态查看云效需求和缺陷；查看工作项详情、描述图片、附件和评论；编辑标题、描述和负责人；直接发布评论；搜索编号或标题，并按优先级、负责人筛选；拖拽卡片流转状态；创建需求或缺陷；将工作项派发到工作区处理。'],
             ['看板使用', '先选择组织（中心版）和项目，再切换「需求 / 缺陷」。输入编号或标题后点「刷新」搜索；优先级和负责人筛选会立即生效。拖动工作项到目标状态列即可流转。'],
             ['详情与流转', '点击工作项查看状态、负责人、创建人、项目、时间、描述、附件和评论；附件里的图片与视频可在详情内直接预览，其余类型点击下载；右上角「流转」可直接切换状态，不用回到看板；详情内可直接发布评论，点「编辑」修改标题、描述和负责人；含图片/表格的描述保存前会二次确认。状态流转会调用云效接口；令牌无工作项写权限时，操作会失败，不会仅在本地改变状态。'],
-            ['创建工作项', '点击「新建」填写标题、描述和负责人，创建需求或缺陷；描述支持富文本排版（加粗、列表、引用、代码块、链接），也可以选择附件随工作项一起上传。负责人列表和工作项类型由所选项目加载。创建成功后可在看板中查看。'],
+            ['创建工作项', '点击「新建」填写标题、描述和负责人，创建需求或缺陷；描述支持富文本排版（加粗、列表、引用、代码块、链接），可直接粘贴截图插入描述，也可以单独选择附件上传。负责人列表和工作项类型由所选项目加载。创建成功后可在看板中查看。'],
             ['派发到工作区', '点击开放状态工作项上的「处理」（看板行内或详情右上角），选择工作区后会启动会话并预填工作提示。插件会尝试将工作项流转到开发阶段；完成并推送后可使用 yunxiao_transition 更新状态。'],
                 ['评论与提交关联', '详情内可直接发布 Markdown 评论；AI 侧使用 yunxiao_comment 将改动说明写入工作项评论，推送后可附带提交 SHA、标题和 Codeup 提交页 URL 关联提交。'],
                 ['流水线', '当云效账号或令牌具备流水线权限时，顶部会显示「看板 / 流水线」Tab 切换。可在流水线页查看流水线列表、最近运行记录、阶段与任务状态，并使用默认配置或可选 JSON 运行参数触发新的运行；没有流水线读写权限时，触发运行会被云效拒绝并显示原因。'],
@@ -2794,10 +2928,10 @@ window.__ModuleLoader__.load({
               h('div', { style: { fontSize: 12, color: 'var(--m-muted)', marginBottom: 4 } }, '描述'),
               h(RichTextEditor, {
                 onChange: (html) => setCreateForm((form) => ({ ...form, descriptionHtml: html })),
-                onFiles: addAttachments,
+                onInlineImage: acceptInlineImage,
                 placeholder: '填写描述，可使用上方工具栏排版…',
               }),
-              h('div', { style: { fontSize: 11.5, color: 'var(--m-muted)', marginTop: 4 } }, '支持富文本；粘贴图片会加入下方附件列表。')),
+              h('div', { style: { fontSize: 11.5, color: 'var(--m-muted)', marginTop: 4 } }, '支持富文本；可直接粘贴图片到描述中排版。附件请单独在下方选择。')),
             h('div', { style: { marginBottom: 12 } },
               h('div', { style: { fontSize: 12, color: 'var(--m-muted)', marginBottom: 4 } }, createFiles.length ? `附件 ${createFiles.length}/${MAX_ATTACHMENT_COUNT}` : '附件'),
               createFiles.length ? h('div', { className: 'yx-attach-list' }, createFiles.map((file, index) => h('div', {
@@ -2834,7 +2968,7 @@ window.__ModuleLoader__.load({
                   opacity: creating || !createForm.subject.trim() || !createForm.assignedTo || !members.length || !createForm.workitemTypeId || typesLoading || !!typesError ? .55 : 1,
                 },
               }, creating
-                ? (uploadProgress ? `上传附件 ${Math.min(uploadProgress.done + 1, uploadProgress.total)}/${uploadProgress.total}…` : '创建中…')
+                ? (uploadProgress ? `${uploadProgress.stage} ${Math.min(uploadProgress.done + 1, uploadProgress.total)}/${uploadProgress.total}…` : '创建中…')
                 : createFiles.length ? `创建并上传 ${createFiles.length} 个附件` : '创建')))) : null,
         settings ? h(Settings, {
           initial: settings, orgs, onSave: saveSettings, onClose: () => setSettings(null),
@@ -2874,7 +3008,7 @@ window.__ModuleLoader__.load({
         }, Board))
       },
       // 纯函数单元测试入口；浏览器加载时由 module loader 忽略
-          __test: { isHtml, hasRichMedia, editPatch, markdownToHtml, commentKind, mergePeople, mergeMemberOptions, assigneeOptionsWithFallback, emptyText, oauthSummary, oauthScopeText, flowStatusLabel, flowTriggerLabel, flowRunActive, parseFlowRunParams, htmlIsEmpty, mergeAttachmentFiles, attachmentUploadUrl },
+          __test: { isHtml, hasRichMedia, editPatch, markdownToHtml, commentKind, mergePeople, mergeMemberOptions, assigneeOptionsWithFallback, emptyText, oauthSummary, oauthScopeText, flowStatusLabel, flowTriggerLabel, flowRunActive, parseFlowRunParams, htmlIsEmpty, mergeAttachmentFiles, attachmentUploadUrl, embedSrcOf },
     }
   },
 })

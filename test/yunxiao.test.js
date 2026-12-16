@@ -129,7 +129,10 @@ test('creation carries a rich text description with an explicit format type', as
 test('attachment upload posts multipart data to the work item attachments endpoint', async () => {
   const { fetch, calls } = fakeFetch([{
     match: '/workitems/wid/attachments', method: 'POST',
-    json: { id: 'f1', name: '截图.png', size: 5, url: 'https://oss.example/f1', embedHtml: '<img src="https://oss.example/f1">' },
+    json: {
+      id: 'f1', name: '截图.png', size: 5, url: 'https://oss.example/f1',
+      embedUrl: 'https://oss.example/embed/f1', embedHtml: '<img src="https://oss.example/embed/f1">',
+    },
   }])
   const client = createClient({ token: 'cfg', organizationId: 'org', baseUrl: 'https://yun.example' }, { fetch })
   const result = await client.uploadAttachment({ id: 'wid', name: '截图.png', contentType: 'image/png', data: Buffer.from('hello') })
@@ -141,7 +144,8 @@ test('attachment upload posts multipart data to the work item attachments endpoi
   assert.equal(file.type, 'image/png')
   assert.equal(await file.text(), 'hello')
   assert.deepEqual(result, {
-    id: 'f1', name: '截图.png', size: 5, url: 'https://oss.example/f1', embedHtml: '<img src="https://oss.example/f1">',
+    id: 'f1', name: '截图.png', size: 5, url: 'https://oss.example/f1',
+    embedUrl: 'https://oss.example/embed/f1', embedHtml: '<img src="https://oss.example/embed/f1">',
   })
 })
 
@@ -738,6 +742,11 @@ test('update sends only the changed fields', async () => {
     assignedTo: 'u1',
   })
   assert.deepEqual(result, { workitemId: 'wid', updated: ['subject', 'description', 'assignedTo'] })
+  await client.updateWorkitem({ id: 'wid', description: '<p>富文本</p><img src="https://oss.example/embed/f1">', formatType: 'RICHTEXT' })
+  assert.deepEqual(calls[1].body, {
+    description: '<p>富文本</p><img src="https://oss.example/embed/f1">',
+    formatType: 'RICHTEXT',
+  })
 })
 
 test('update refuses empty title, bad description or assignee and an empty patch before writing', async () => {
@@ -746,6 +755,7 @@ test('update refuses empty title, bad description or assignee and an empty patch
   await assert.rejects(client.updateWorkitem({ id: 'wid', subject: '   ' }), /标题/)
   await assert.rejects(client.updateWorkitem({ id: 'wid', description: 42 }), /描述必须是文本/)
   await assert.rejects(client.updateWorkitem({ id: 'wid', description: 'x'.repeat(100001) }), /100000/)
+  await assert.rejects(client.updateWorkitem({ id: 'wid', description: 'x', formatType: 'HTML' }), /RICHTEXT 或 MARKDOWN/)
   await assert.rejects(client.updateWorkitem({ id: 'wid', assignedTo: '  ' }), /负责人/)
   await assert.rejects(client.updateWorkitem({ id: 'wid', assignedTo: 42 }), /负责人/)
   await assert.rejects(client.updateWorkitem({ id: 'wid' }), /没有需要更新的内容/)

@@ -17,7 +17,7 @@ const exported = captured.factory((name) => {
   if (name === 'react') return stubReact
   throw new Error(`unexpected module: ${name}`)
 })
-const { isHtml, hasRichMedia, editPatch, markdownToHtml, commentKind, mergePeople, mergeMemberOptions, assigneeOptionsWithFallback, emptyText, oauthSummary, oauthScopeText, flowStatusLabel, flowTriggerLabel, flowRunActive, parseFlowRunParams, htmlIsEmpty, mergeAttachmentFiles, attachmentUploadUrl } = exported.__test
+const { isHtml, hasRichMedia, editPatch, markdownToHtml, commentKind, mergePeople, mergeMemberOptions, assigneeOptionsWithFallback, emptyText, oauthSummary, oauthScopeText, flowStatusLabel, flowTriggerLabel, flowRunActive, parseFlowRunParams, htmlIsEmpty, mergeAttachmentFiles, attachmentUploadUrl, embedSrcOf } = exported.__test
 
 test('client edit patch only submits changed fields', () => {
   const detail = { subject: '旧标题', description: '旧描述' }
@@ -50,6 +50,9 @@ test('rich text editor treats blank markup as an empty description', () => {
   assert.equal(htmlIsEmpty('<p>&nbsp;</p>'), true)
   assert.equal(htmlIsEmpty('<p>需求描述</p>'), false)
   assert.equal(htmlIsEmpty('<ul><li>条目</li></ul>'), false)
+  // 只有图片也算有内容，提交时会走上传并写回描述的流程
+  assert.equal(htmlIsEmpty('<p><img src="https://oss.example/embed/f1"></p>'), false)
+  assert.equal(htmlIsEmpty('<table><tr><td>x</td></tr></table>'), false)
 })
 
 test('attachment picker enforces count, size and duplicate limits', () => {
@@ -80,8 +83,19 @@ test('create dialog wires the rich text editor and attachment upload', async () 
   assert.match(source, /function RichTextEditor\(/)
   assert.match(source, /contentEditable: true/)
   assert.match(source, /formatType: 'RICHTEXT'/)
-  assert.match(source, /uploadAttachmentFile\(result\.id, file, orgId\)/)
+  assert.match(source, /uploadAttachmentFile\(created\.id, file, orgId\)/)
   assert.match(source, /'x-dsh-taskboard-action': 'attachment'/)
+  // 粘贴图片插入描述，提交时上传并整体写回富文本
+  assert.match(source, /data-yx-inline-id/)
+  assert.match(source, /function prepareDescription\(/)
+  assert.match(source, /function replaceInlineImages\(/)
+  assert.match(source, /updateWorkitem', \{ id: created\.id, description: finalHtml, formatType: 'RICHTEXT'/)
+})
+
+test('embedded image src is read from the upload response html', () => {
+  assert.equal(embedSrcOf('<img src="https://oss.example/embed/f1" />'), 'https://oss.example/embed/f1')
+  assert.equal(embedSrcOf("<img alt='x' src='https://oss.example/embed/f2'>"), 'https://oss.example/embed/f2')
+  assert.equal(embedSrcOf(''), '')
 })
 
 test('client builds the assignee filter from user ids', () => {

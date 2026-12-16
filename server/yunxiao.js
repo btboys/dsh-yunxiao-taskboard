@@ -208,8 +208,9 @@ export function createClient(config, { fetch: fetchImpl = fetch, env, oauth = nu
       id: json.id ?? '',
       name: json.name || filename,
       size: json.size ?? bytes.byteLength,
-      // RICHTEXT 描述需要 embedHtml，普通展示用临时下载地址
+      // RICHTEXT 描述用永久嵌入地址；url 是带时效的下载地址
       url: json.url ?? '',
+      embedUrl: json.embedUrl ?? '',
       embedHtml: json.embedHtml ?? '',
     }
   }
@@ -262,7 +263,7 @@ export function createClient(config, { fetch: fetchImpl = fetch, env, oauth = nu
     )
   }
   // 编辑只改传入的字段；未传的字段保持云效原值
-  async function updateWorkitem({ id, subject, description, assignedTo } = {}) {
+  async function updateWorkitem({ id, subject, description, assignedTo, formatType } = {}) {
     const wid = await resolveId(id)
     const body = {}
     const updated = []
@@ -275,9 +276,12 @@ export function createClient(config, { fetch: fetchImpl = fetch, env, oauth = nu
     if (description !== undefined) {
       if (typeof description !== 'string') throw new Error('描述必须是文本')
       if (description.length > 100000) throw new Error('描述不能超过 100000 个字符')
-      // 详情展示的是纯文本，编辑保存时按 Markdown 重新排版
+      if (formatType !== undefined && !['RICHTEXT', 'MARKDOWN'].includes(formatType)) {
+        throw new Error('描述格式仅支持 RICHTEXT 或 MARKDOWN')
+      }
+      // 编辑表单默认按 Markdown 保存；创建时的富文本描述写回用 RICHTEXT
       body.description = description
-      body.formatType = 'MARKDOWN'
+      body.formatType = formatType || 'MARKDOWN'
       updated.push('description')
     }
     if (assignedTo !== undefined) {
