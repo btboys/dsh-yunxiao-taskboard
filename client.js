@@ -1510,6 +1510,7 @@ window.__ModuleLoader__.load({
 .yx-attach-remove{flex:none;border:0;background:none;color:var(--m-muted);cursor:pointer;font-size:15px;line-height:1;padding:2px 4px;border-radius:4px}
 .yx-attach-remove:hover{background:var(--hover);color:var(--m-ink)}
 .yx-attach-remove:disabled{cursor:default;opacity:.5}
+.yx-create-row{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px}
 @media (hover:none){.yx-acts{opacity:1;pointer-events:auto}}
 @media (max-width:880px){
   .yx-bar{flex-wrap:wrap;gap:8px 10px;padding:10px 12px}
@@ -1537,6 +1538,7 @@ window.__ModuleLoader__.load({
       .yx-flow-side{width:auto;max-height:210px;border-right:0;border-bottom:1px solid var(--line)}
       .yx-flow-main{overflow:visible;padding:12px}
     }
+@media (max-width:640px){.yx-create-row{grid-template-columns:1fr}}
 `
 
     // 可流转状态列表：看板行内和详情抽屉都用这一份，避免两处各写一套错误处理
@@ -2779,13 +2781,14 @@ window.__ModuleLoader__.load({
             role: 'dialog', 'aria-modal': true, 'aria-labelledby': 'create-workitem-title',
             onClick: (event) => event.stopPropagation(),
             style: {
-              width: 560, maxWidth: '94vw', maxHeight: '90vh', overflowY: 'auto', boxSizing: 'border-box',
+              width: 760, maxWidth: '94vw', maxHeight: '90vh', overflowY: 'auto', boxSizing: 'border-box',
               background: 'var(--m-bg)', borderRadius: 14, padding: 20, boxShadow: '0 18px 50px rgba(50,40,25,.24)',
             },
           },
             h('h2', { id: 'create-workitem-title', style: { margin: '0 0 14px', fontSize: 16 } }, category === 'Bug' ? '新建缺陷' : '新建需求'),
-            h('label', { style: { display: 'block', marginBottom: 12 } }, h('span', { style: { display: 'block', fontSize: 12, marginBottom: 4 } }, '工作项类型 *'), h('select', { required: true, value: createForm.workitemTypeId || '', disabled: typesLoading || !!typesError, onChange: (event) => setCreateForm((form) => ({ ...form, workitemTypeId: event.target.value })), style: { ...fieldStyle, width: '100%', boxSizing: 'border-box' } }, h('option', { value: '' }, typesLoading ? '类型加载中…' : typesError ? '类型加载失败' : '请选择类型'), workitemTypes.map((type) => h('option', { key: type.id, value: type.id }, type.name))), typesError ? h('span', { role: 'alert', style: { display: 'block', color: 'var(--m-err)', fontSize: 12, marginTop: 4 } }, typesError) : null),
-            h('label', { style: { display: 'block', marginBottom: 12 } }, h('span', { style: { display: 'block', fontSize: 12, marginBottom: 4 } }, '负责人 *'), h('select', { required: true, value: createForm.assignedTo, onChange: (event) => setCreateForm((form) => ({ ...form, assignedTo: event.target.value })), style: { ...fieldStyle, width: '100%', boxSizing: 'border-box' } }, h('option', { value: '' }, members.length ? '请选择项目成员' : '暂无可选成员'), members.map((member) => h('option', { key: member.id, value: member.id }, member.name)))),
+            h('div', { className: 'yx-create-row' },
+              h('label', { style: { display: 'block' } }, h('span', { style: { display: 'block', fontSize: 12, marginBottom: 4 } }, '工作项类型 *'), h('select', { required: true, value: createForm.workitemTypeId || '', disabled: typesLoading || !!typesError, onChange: (event) => setCreateForm((form) => ({ ...form, workitemTypeId: event.target.value })), style: { ...fieldStyle, width: '100%', boxSizing: 'border-box' } }, h('option', { value: '' }, typesLoading ? '类型加载中…' : typesError ? '类型加载失败' : '请选择类型'), workitemTypes.map((type) => h('option', { key: type.id, value: type.id }, type.name))), typesError ? h('span', { role: 'alert', style: { display: 'block', color: 'var(--m-err)', fontSize: 12, marginTop: 4 } }, typesError) : null),
+              h('label', { style: { display: 'block' } }, h('span', { style: { display: 'block', fontSize: 12, marginBottom: 4 } }, '负责人 *'), h('select', { required: true, value: createForm.assignedTo, onChange: (event) => setCreateForm((form) => ({ ...form, assignedTo: event.target.value })), style: { ...fieldStyle, width: '100%', boxSizing: 'border-box' } }, h('option', { value: '' }, members.length ? '请选择项目成员' : '暂无可选成员'), members.map((member) => h('option', { key: member.id, value: member.id }, member.name))))),
             h('label', { style: { display: 'block', marginBottom: 12 } }, h('span', { style: { display: 'block', fontSize: 12, marginBottom: 4 } }, '标题 *'), h('input', { autoFocus: true, value: createForm.subject, onChange: (event) => setCreateForm((form) => ({ ...form, subject: event.target.value })), style: { ...fieldStyle, width: '100%', boxSizing: 'border-box' } })),
             h('div', { style: { marginBottom: 12 } },
               h('div', { style: { fontSize: 12, color: 'var(--m-muted)', marginBottom: 4 } }, '描述'),
