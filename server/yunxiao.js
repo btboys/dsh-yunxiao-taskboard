@@ -33,6 +33,42 @@ export function mediaKind(name) {
   return 'file'
 }
 
+// 创建/补传附件共用同一组上限，Host 与前端保持一致
+export const ATTACHMENT_LIMITS = Object.freeze({ count: 5, bytes: 10 * 1024 * 1024 })
+
+function attachmentName(value) {
+  const raw = typeof value === 'string' ? value.trim() : ''
+  // 浏览器只给文件名；调用方传完整路径时只取最后一段，避免把目录写进云效
+  const name = raw.replace(/\\/g, '/').split('/').pop() ?? ''
+  if (!name) throw new Error('附件名不能为空')
+  if (name.length > 200) throw new Error('附件名不能超过 200 个字符')
+  if (/[\u0000-\u001f\u007f]/.test(name)) throw new Error('附件名包含非法字符')
+  return name
+}
+
+function attachmentBytes(data) {
+  if (data instanceof Uint8Array) return data
+  if (data instanceof ArrayBuffer) return new Uint8Array(data)
+  if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+  throw new Error('附件内容不合法')
+}
+
+// 先完整校验再写云效：坏输入不会留下一个没有附件的半成品工作项
+function prepareAttachments(attachments) {
+  const list = Array.isArray(attachments) ? attachments : []
+  if (!list.length) return []
+  if (list.length > ATTACHMENT_LIMITS.count) throw new Error(`一次最多上传 ${ATTACHMENT_LIMITS.count} 个附件`)
+  return list.map((file) => {
+    const name = attachmentName(file?.name)
+    const bytes = attachmentBytes(file?.data)
+    if (!bytes.byteLength) throw new Error(`附件 ${name} 内容为空`)
+    if (bytes.byteLength > ATTACHMENT_LIMITS.bytes) {
+      throw new Error(`附件 ${name} 超过 ${ATTACHMENT_LIMITS.bytes / 1024 / 1024} MB`)
+    }
+    return { name, contentType: typeof file?.contentType === 'string' ? file.contentType : '', data: bytes }
+  })
+}
+
 export function flowCapabilityFromError(error) {
   if (error?.status === 401 || error?.status === 403) {
     return { available: false, provisional: false, error: '当前云效账号或令牌没有流水线权限' }
@@ -144,7 +180,40 @@ export function createClient(config, { fetch: fetchImpl = fetch, env, oauth = nu
       .filter((item) => item?.enable !== false && item?.id && (!item.categoryId || item.categoryId === category))
       .map((item) => ({ id: item.id, name: item.name || item.id }))
   }
-  async function createWorkitem({ spaceId, category, subject, description, assignedTo, workitemTypeId } = {}) {
+  // 上传工作项附件：multipart 表单直传云效，令牌与文件都只在 Host 侧经过
+  async function uploadAttachment({ id, name, contentType, data } = {}) {
+    if (!id) throw new Error('缺少工作项 ID')
+    const filename = attachmentName(name)
+    const bytes = attachmentBytes(data)
+    if (!bytes.byteLength) throw new Error('附件内容为空')
+    if (bytes.byteLength > ATTACHMENT_LIMITS.bytes) {
+      throw new Error(`附件 ${filename} 超过 ${ATTACHMENT_LIMITS.bytes / 1024 / 1024} MB`)
+    }
+    const wid = await resolveId(id)
+    const form = new FormData()
+    form.append('file', new Blob([bytes], { type: contentType || 'application/octet-stream' }), filename)
+    const response = await authorizedFetch(connection.workitemAttachments(wid), { method: 'POST', body: form })
+    const text = await response.text()
+    let json = {}
+    try {
+      json = text ? JSON.parse(text) : {}
+    } catch {}
+    if (!response.ok) {
+      const error = new Error(json.errorMessage || json.message || `附件上传失败 ${response.status}`)
+      error.status = response.status
+      error.errorCode = json.errorCode || json.error || json.code || ''
+      throw error
+    }
+    return {
+      id: json.id ?? '',
+      name: json.name || filename,
+      size: json.size ?? bytes.byteLength,
+      // RICHTEXT 描述需要 embedHtml，普通展示用临时下载地址
+      url: json.url ?? '',
+      embedHtml: json.embedHtml ?? '',
+    }
+  }
+  async function createWorkitem({ spaceId, category, subject, description, assignedTo, workitemTypeId, formatType, attachments } = {}) {
     const title = typeof subject === 'string' ? subject.trim() : ''
     if (!spaceId) throw new Error('请选择项目')
     if (!['Req', 'Bug'].includes(category)) throw new Error('工作项类型仅支持 Req 或 Bug')
@@ -153,12 +222,32 @@ export function createClient(config, { fetch: fetchImpl = fetch, env, oauth = nu
     if (description != null && typeof description !== 'string') throw new Error('描述必须是文本')
     if (description?.length > 100000) throw new Error('描述不能超过 100000 个字符')
     if (typeof workitemTypeId !== 'string' || !workitemTypeId.trim()) throw new Error('请选择工作项类型')
+    if (formatType !== undefined && !['RICHTEXT', 'MARKDOWN'].includes(formatType)) {
+      throw new Error('描述格式仅支持 RICHTEXT 或 MARKDOWN')
+    }
+    const prepared = prepareAttachments(attachments)
     const { json } = await request(connection.createWorkitem, { method: 'POST', body: {
       spaceId, category, workitemType: workitemTypeId.trim(), subject: title, assignedTo: assignedTo.trim(),
-      ...(description ? { description } : {}),
+      ...(description ? { description, formatType: formatType || 'RICHTEXT' } : {}),
     } })
     if (!json.id) throw new Error('云效未返回新建工作项 ID，无法确认创建结果，请在云效中检查，勿直接重试')
-    return { id: json.id, ...(json.serialNumber ? { serialNumber: json.serialNumber } : {}), subject: title, category }
+    // 工作项已创建：附件逐个上传，失败只记为附件失败，绝不重发创建工作项
+    const uploaded = []
+    for (const file of prepared) {
+      try {
+        const stored = await uploadAttachment({ id: json.id, name: file.name, contentType: file.contentType, data: file.data })
+        uploaded.push({ name: file.name, ok: true, id: stored.id, size: stored.size })
+      } catch (error) {
+        uploaded.push({ name: file.name, ok: false, error: error?.message || '附件上传失败' })
+      }
+    }
+    return {
+      id: json.id,
+      ...(json.serialNumber ? { serialNumber: json.serialNumber } : {}),
+      subject: title,
+      category,
+      ...(uploaded.length ? { attachments: uploaded } : {}),
+    }
   }
   // 描述/评论里的图默认是网页登录态地址；OpenAPI 能换出可匿名访问的 OSS 直链
   async function rewriteEmbeddedFiles(html, fileUrl) {
@@ -370,6 +459,7 @@ export function createClient(config, { fetch: fetchImpl = fetch, env, oauth = nu
     projectMembers,
     workitemTypes,
     createWorkitem,
+    uploadAttachment,
     updateWorkitem,
     comments,
     pipelines,

@@ -37,6 +37,7 @@ export function resolveConnection(config = {}, env = process.env, { requireToken
       ? `${root}/projects/${encodeURIComponent(id)}/members`
       : `${baseUrl}/oapi/v1/projex/projects/${encodeURIComponent(id)}/members`,
     workitem: (id) => `${root}/workitems/${encodeURIComponent(id)}`,
+    workitemAttachments: (id) => `${root}/workitems/${encodeURIComponent(id)}/attachments`,
     workflow: (id) => `${root}/workitems/${encodeURIComponent(id)}/workflow`,
     comments: (id) => `${root}/workitems/${encodeURIComponent(id)}/comments`,
     extRelations: (id) => `${root}/workitems/${encodeURIComponent(id)}/extRelationRecords`,

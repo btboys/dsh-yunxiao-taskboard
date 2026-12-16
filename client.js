@@ -38,6 +38,9 @@ window.__ModuleLoader__.load({
     // 列宽下限：再窄卡片标题就会一字一行，宁可横向滚动
     const COLUMN_MIN_WIDTH = 192
     const PHASE_LABEL = { Req: { start: '开发中', pushed: '测试中' }, Bug: { start: '处理中', pushed: '已修复' } }
+    // 与 Host 侧 ATTACHMENT_LIMITS 保持一致；前端先拦住明显超限的选择
+    const MAX_ATTACHMENT_COUNT = 5
+    const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
 
     function Icon() {
       return h('svg', {
@@ -282,7 +285,7 @@ window.__ModuleLoader__.load({
       'P', 'DIV', 'SPAN', 'BR', 'HR', 'STRONG', 'B', 'EM', 'I', 'U', 'S', 'SUB', 'SUP',
       'UL', 'OL', 'LI', 'BLOCKQUOTE', 'PRE', 'CODE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6',
       'TABLE', 'THEAD', 'TBODY', 'TFOOT', 'TR', 'TD', 'TH', 'COLGROUP', 'COL',
-      'A', 'IMG', 'FIGURE', 'FIGCAPTION',
+      'A', 'IMG', 'FIGURE', 'FIGCAPTION', 'STRIKE',
     ])
     const DROP_TAGS = new Set(['SCRIPT', 'STYLE', 'IFRAME', 'OBJECT', 'EMBED', 'LINK', 'META', 'FORM', 'INPUT', 'BUTTON'])
     const KEEP_ATTRS = new Set([
@@ -322,6 +325,8 @@ window.__ModuleLoader__.load({
             child.setAttribute('rel', 'noreferrer')
           }
           if (child.tagName === 'IMG') {
+            // 粘进来的本地图片只有 data: 地址，发不到云效，直接丢掉而不是留一个破图
+            if (!child.getAttribute('src')) { child.remove(); continue }
             child.setAttribute('loading', 'lazy')
             child.style.maxWidth = '100%'
             child.style.height = 'auto'
@@ -406,6 +411,193 @@ window.__ModuleLoader__.load({
       if (bytes < 1024) return `${bytes} B`
       if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
       return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+    }
+
+    // 富文本编辑器只把排版标签发出去；空白段落视为没有描述
+    function htmlIsEmpty(html) {
+      const text = String(html ?? '')
+        .replace(/<br\s*\/?>/gi, ' ')
+        .replace(/<[^>]*>/g, ' ')
+        .replace(/&nbsp;|&#160;/gi, ' ')
+        .trim()
+      return !text
+    }
+
+    // 选择附件：去重、数量上限和单文件上限都在这里统一判断，返回可直接展示的错误
+    function mergeAttachmentFiles(existing, incoming, { maxCount = MAX_ATTACHMENT_COUNT, maxBytes = MAX_ATTACHMENT_BYTES } = {}) {
+      const files = Array.isArray(existing) ? existing.slice() : []
+      const errors = []
+      const seen = new Set(files.map((file) => `${file.name}:${file.size}`))
+      for (const file of incoming || []) {
+        if (!file) continue
+        const key = `${file.name}:${file.size}`
+        if (seen.has(key)) {
+          errors.push(`${file.name} 已在列表中`)
+          continue
+        }
+        if (file.size > maxBytes) {
+          errors.push(`${file.name} 超过 ${Math.round(maxBytes / 1024 / 1024)} MB`)
+          continue
+        }
+        if (files.length >= maxCount) {
+          errors.push(`最多上传 ${maxCount} 个附件，其他文件未加入`)
+          break
+        }
+        seen.add(key)
+        files.push(file)
+      }
+      return { files, error: errors.join('；') }
+    }
+
+    function attachmentUploadUrl(id, name, orgId) {
+      const params = new URLSearchParams({ id: String(id), name: String(name) })
+      if (orgId) params.set('orgId', orgId)
+      return `/api/yunxiao-taskboard/attachment?${params.toString()}`
+    }
+
+    // 文件本体作为请求体直传 Host；Host 再以 multipart 转给云效，令牌不进页面
+    async function uploadAttachmentFile(id, file, orgId) {
+      const response = await fetch(attachmentUploadUrl(id, file.name, orgId), {
+        method: 'POST',
+        headers: {
+          'content-type': file.type || 'application/octet-stream',
+          'x-dsh-taskboard-action': 'attachment',
+        },
+        body: file,
+      })
+      const text = await response.text()
+      let payload
+      try {
+        payload = JSON.parse(text)
+      } catch {
+        const detail = text.trim().slice(0, 160)
+        throw new Error(`服务器返回了非 JSON 响应 (HTTP ${response.status})${detail ? `：${detail}` : ''}`)
+      }
+      if (!payload.ok) throw new Error(payload.error || '附件上传失败')
+      return payload.value
+    }
+
+    const RICH_TOOLBAR = [
+      { label: '粗', title: '加粗', command: 'bold', style: { fontWeight: 700 } },
+      { label: '斜', title: '斜体', command: 'italic', style: { fontStyle: 'italic' } },
+      { label: '下', title: '下划线', command: 'underline', style: { textDecoration: 'underline' } },
+      { label: '删', title: '删除线', command: 'strikeThrough', style: { textDecoration: 'line-through' } },
+      { label: '标题', title: '小标题', command: 'formatBlock', value: 'H3' },
+      { label: '列表', title: '无序列表', command: 'insertUnorderedList' },
+      { label: '1.', title: '有序列表', command: 'insertOrderedList' },
+      { label: '引用', title: '引用', command: 'formatBlock', value: 'BLOCKQUOTE' },
+      { label: '代码', title: '代码块', command: 'formatBlock', value: 'PRE' },
+    ]
+
+    // 轻量富文本：contentEditable + 浏览器原生编辑命令，不引入编辑器依赖
+    function RichTextEditor({ onChange, onFiles, placeholder }) {
+      const editorRef = useRef(null)
+      const savedRange = useRef(null)
+      const [linkOpen, setLinkOpen] = useState(false)
+      const [linkUrl, setLinkUrl] = useState('')
+      const [linkError, setLinkError] = useState('')
+
+      function run(command, value) {
+        const editor = editorRef.current
+        if (!editor) return
+        editor.focus()
+        document.execCommand(command, false, value ?? null)
+        onChange(editor.innerHTML)
+      }
+
+      // 打开链接输入框会转移焦点，先记住编辑器里的选区
+      function openLink() {
+        const editor = editorRef.current
+        const selection = window.getSelection()
+        savedRange.current = null
+        if (editor && selection && selection.rangeCount) {
+          const range = selection.getRangeAt(0)
+          if (editor.contains(range.commonAncestorContainer)) savedRange.current = range.cloneRange()
+        }
+        setLinkUrl('')
+        setLinkError('')
+        setLinkOpen(true)
+      }
+
+      function applyLink() {
+        const url = linkUrl.trim()
+        if (!/^https?:\/\//i.test(url)) {
+          setLinkError('链接必须以 http:// 或 https:// 开头')
+          return
+        }
+        const editor = editorRef.current
+        const selection = window.getSelection()
+        if (savedRange.current && selection) {
+          selection.removeAllRanges()
+          selection.addRange(savedRange.current)
+        }
+        editor.focus()
+        if (!selection || selection.isCollapsed) {
+          const escapeHtml = (text) => String(text).replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]))
+          // 没有选中文本时插入一个可点击的链接文本，而不是无声失败
+          document.execCommand('insertHTML', false, `<a href="${escapeHtml(url)}">${escapeHtml(url)}</a>`)
+        } else {
+          document.execCommand('createLink', false, url)
+        }
+        setLinkOpen(false)
+        onChange(editor.innerHTML)
+      }
+
+      return h('div', { className: 'yx-rte' },
+        h('div', { className: 'yx-rte-toolbar', role: 'toolbar', 'aria-label': '描述格式' },
+          RICH_TOOLBAR.map((item) => h('button', {
+            key: item.title,
+            type: 'button',
+            className: 'yx-rte-btn',
+            title: item.title,
+            'aria-label': item.title,
+            // 按下按钮时不要抢走编辑器选区，否则命令作用不到选中文本
+            onMouseDown: (event) => event.preventDefault(),
+            onClick: () => run(item.command, item.value),
+            style: item.style,
+          }, item.label)),
+          h('button', {
+            type: 'button', className: 'yx-rte-btn', title: '插入链接', 'aria-label': '插入链接',
+            onMouseDown: (event) => event.preventDefault(),
+            'aria-expanded': linkOpen,
+            onClick: () => (linkOpen ? setLinkOpen(false) : openLink()),
+          }, '链接'),
+          h('button', {
+            type: 'button', className: 'yx-rte-btn', title: '清除格式', 'aria-label': '清除格式',
+            onMouseDown: (event) => event.preventDefault(),
+            onClick: () => run('removeFormat'),
+          }, '清除')),
+        linkOpen ? h('div', { className: 'yx-rte-linkrow' },
+          h('input', {
+            value: linkUrl, autoFocus: true, placeholder: 'https://example.com', 'aria-label': '链接地址',
+            onChange: (event) => { setLinkUrl(event.target.value); setLinkError('') },
+            onKeyDown: (event) => {
+              if (event.key === 'Enter') { event.preventDefault(); applyLink() }
+              if (event.key === 'Escape') { event.stopPropagation(); event.preventDefault(); setLinkOpen(false) }
+            },
+            style: { ...fieldStyle, flex: 1, minWidth: 120, padding: '4px 8px' },
+          }),
+          h('button', { type: 'button', className: 'yx-rte-btn', onClick: applyLink }, '插入'),
+          h('button', { type: 'button', className: 'yx-rte-btn', onClick: () => setLinkOpen(false) }, '取消'),
+          linkError ? h('span', { role: 'alert', style: { color: 'var(--m-err)', fontSize: 11.5, flexBasis: '100%' } }, linkError) : null) : null,
+        h('div', {
+          ref: editorRef,
+          className: 'yx-rte-body',
+          contentEditable: true,
+          suppressContentEditableWarning: true,
+          role: 'textbox',
+          'aria-multiline': 'true',
+          'aria-label': '描述',
+          'data-placeholder': placeholder || '填写描述…',
+          onInput: (event) => onChange(event.currentTarget.innerHTML),
+          // 粘贴截图时直接收进附件列表，避免 data: 图片进不了云效
+          onPaste: (event) => {
+            const files = Array.from(event.clipboardData?.files || [])
+            if (!files.length || !onFiles) return
+            event.preventDefault()
+            onFiles(files)
+          },
+        }))
     }
 
     function Alert({ message, tone }) {
@@ -1296,6 +1488,28 @@ window.__ModuleLoader__.load({
 .yx-flow-job{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;padding:5px 0 0 14px;font-size:12px;color:var(--m-ink2)}
 .yx-flow-job-meta{font-size:11.5px;color:var(--m-muted);margin-left:auto}
 .yx-flow-empty{color:var(--m-muted);font-size:12.5px;padding:12px 0}
+.yx-rte{border:1px solid var(--m-line);border-radius:8px;background:var(--m-soft);overflow:hidden}
+.yx-rte:focus-within{border-color:var(--focus)}
+.yx-rte-toolbar{display:flex;flex-wrap:wrap;gap:2px;padding:4px 6px;border-bottom:1px solid var(--m-line-soft);background:var(--m-bg)}
+.yx-rte-linkrow{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:6px;border-bottom:1px solid var(--m-line-soft);background:var(--m-bg)}
+.yx-rte-btn{border:0;background:none;color:var(--m-ink2);font:inherit;font-size:12.5px;line-height:1.5;padding:3px 6px;border-radius:4px;cursor:pointer;min-width:24px}
+.yx-rte-btn:hover{background:var(--hover);color:var(--m-ink)}
+.yx-rte-body{min-height:132px;max-height:280px;overflow-y:auto;padding:9px 11px;outline:none;font-size:13.5px;line-height:1.65;color:var(--m-ink);word-break:break-word}
+.yx-rte-body:empty:before{content:attr(data-placeholder);color:var(--m-muted);pointer-events:none}
+.yx-rte-body p{margin:0 0 8px}
+.yx-rte-body p:last-child{margin-bottom:0}
+.yx-rte-body h3{margin:10px 0 6px;font-size:15px}
+.yx-rte-body blockquote{margin:8px 0;padding:2px 10px;border-left:3px solid var(--m-line);color:var(--m-ink2)}
+.yx-rte-body pre{margin:8px 0;padding:8px 10px;background:var(--m-bg);border:1px solid var(--m-line-soft);border-radius:6px;overflow-x:auto;font:12.5px/1.55 ui-monospace,Menlo,monospace}
+.yx-rte-body ul,.yx-rte-body ol{margin:4px 0 8px;padding-left:22px}
+.yx-rte-body a{color:var(--m-link)}
+.yx-attach-list{display:flex;flex-direction:column;gap:5px;margin-bottom:6px}
+.yx-attach-item{display:flex;align-items:center;gap:8px;border:1px solid var(--m-line-soft);border-radius:7px;padding:6px 9px;background:var(--m-bg)}
+.yx-attach-name{flex:1;min-width:0;font-size:12.5px;word-break:break-all}
+.yx-attach-size{flex:none;font-size:11.5px;color:var(--m-muted)}
+.yx-attach-remove{flex:none;border:0;background:none;color:var(--m-muted);cursor:pointer;font-size:15px;line-height:1;padding:2px 4px;border-radius:4px}
+.yx-attach-remove:hover{background:var(--hover);color:var(--m-ink)}
+.yx-attach-remove:disabled{cursor:default;opacity:.5}
 @media (hover:none){.yx-acts{opacity:1;pointer-events:auto}}
 @media (max-width:880px){
   .yx-bar{flex-wrap:wrap;gap:8px 10px;padding:10px 12px}
@@ -1754,7 +1968,12 @@ window.__ModuleLoader__.load({
       const [versionInfo, setVersionInfo] = useState(null)
       const [upgradeState, setUpgradeState] = useState(null)
       const [createOpen, setCreateOpen] = useState(false)
-      const [createForm, setCreateForm] = useState({ subject: '', description: '', assignedTo: '' })
+      const [createForm, setCreateForm] = useState({ subject: '', descriptionHtml: '', assignedTo: '' })
+      const [createFiles, setCreateFiles] = useState([])
+      const [attachError, setAttachError] = useState('')
+      const [uploadProgress, setUploadProgress] = useState(null)
+      const [createTone, setCreateTone] = useState('ok')
+      const attachInputRef = useRef(null)
       const [members, setMembers] = useState([])
       const [workitemTypes, setWorkitemTypes] = useState([])
       const [typesLoading, setTypesLoading] = useState(false)
@@ -1934,7 +2153,11 @@ window.__ModuleLoader__.load({
         setCreateOpen(true)
         setCreateError('')
         setCreateResult('')
-        setCreateForm({ subject: '', description: '', assignedTo: '', workitemTypeId: '' })
+        setCreateTone('ok')
+        setCreateForm({ subject: '', descriptionHtml: '', assignedTo: '', workitemTypeId: '' })
+        setCreateFiles([])
+        setAttachError('')
+        setUploadProgress(null)
         setMembers([])
         setWorkitemTypes([])
         setTypesError('')
@@ -1971,19 +2194,69 @@ window.__ModuleLoader__.load({
         }
       }
 
+      function addAttachments(picked) {
+        if (!picked.length) return
+        const { files, error } = mergeAttachmentFiles(createFiles, picked)
+        setCreateFiles(files)
+        setAttachError(error)
+      }
+
+      function pickAttachments(event) {
+        const picked = Array.from(event.target.files || [])
+        // 清空 input，重新选同一个文件也能触发 change
+        event.target.value = ''
+        addAttachments(picked)
+      }
+
+      function removeAttachment(index) {
+        setCreateFiles((current) => current.filter((_, position) => position !== index))
+        setAttachError('')
+      }
+
       async function submitCreate() {
+        if (creating) return
         setCreating(true)
         setCreateError('')
         setCreateResult('')
+        setCreateTone('ok')
         try {
-          const result = await rpc('createWorkitem', { ...createForm, category, spaceId, orgId })
-          setCreateResult(`已创建 ${result.serialNumber || result.id}`)
+          const html = sanitizeHtml(createForm.descriptionHtml || '')
+          const description = htmlIsEmpty(html) ? '' : html
+          const result = await rpc('createWorkitem', {
+            spaceId,
+            category,
+            workitemTypeId: createForm.workitemTypeId,
+            assignedTo: createForm.assignedTo,
+            subject: createForm.subject,
+            ...(description ? { description, formatType: 'RICHTEXT' } : {}),
+            orgId,
+          })
+          // 工作项已创建；附件逐个补传，失败只报告文件，不重试创建
+          const failures = []
+          for (const [index, file] of createFiles.entries()) {
+            setUploadProgress({ done: index, total: createFiles.length })
+            try {
+              await uploadAttachmentFile(result.id, file, orgId)
+            } catch (err) {
+              failures.push(`${file.name}：${err.message}`)
+            }
+          }
+          const label = result.serialNumber || result.id
+          if (failures.length) {
+            setCreateTone('error')
+            setCreateResult(`已创建 ${label}，但 ${failures.length} 个附件上传失败：${failures.join('；')}`)
+          } else {
+            setCreateResult(`已创建 ${label}${createFiles.length ? `，已上传 ${createFiles.length} 个附件` : ''}`)
+          }
           setCreateOpen(false)
+          setCreateFiles([])
+          setUploadProgress(null)
           setTick((value) => value + 1)
         } catch (err) {
           setCreateError(err.message)
         } finally {
           setCreating(false)
+          setUploadProgress(null)
         }
       }
 
@@ -2298,6 +2571,7 @@ window.__ModuleLoader__.load({
 
       const totalCount = (columns || []).reduce((sum, col) => sum + (col.total || 0), 0)
       const notice = createResult || (error ? error.message : '')
+      const noticeError = Boolean(error) || createTone === 'error'
 
       return h('div', { className: 'yx-app', 'data-yx-theme': dark ? 'dark' : 'light' },
         h('style', null, CSS),
@@ -2364,7 +2638,7 @@ window.__ModuleLoader__.load({
           h('span', { className: 'yx-i-badge' }, h(VersionBadge, { info: versionInfo, state: upgradeState, onUpgrade: upgradePlugin })),
           h('button', { className: 'yx-new yx-i-new', type: 'button', onClick: openCreate, disabled: !spaceId }, '新建'))),
 
-        notice ? h('div', { className: 'yx-notice', role: error ? 'alert' : 'status', 'data-kind': error ? 'error' : 'ok' }, notice) : null,
+        notice ? h('div', { className: 'yx-notice', role: noticeError ? 'alert' : 'status', 'data-kind': noticeError ? 'error' : 'ok' }, notice) : null,
         flowCapabilities.provisional && flowCapabilities.error
           ? h('div', { className: 'yx-notice', role: 'status' },
               `流水线权限暂时无法确认：${flowCapabilities.error}。仍可打开流水线页重试。`)
@@ -2485,7 +2759,7 @@ window.__ModuleLoader__.load({
             ['插件能力', '按状态查看云效需求和缺陷；查看工作项详情、描述图片、附件和评论；编辑标题、描述和负责人；直接发布评论；搜索编号或标题，并按优先级、负责人筛选；拖拽卡片流转状态；创建需求或缺陷；将工作项派发到工作区处理。'],
             ['看板使用', '先选择组织（中心版）和项目，再切换「需求 / 缺陷」。输入编号或标题后点「刷新」搜索；优先级和负责人筛选会立即生效。拖动工作项到目标状态列即可流转。'],
             ['详情与流转', '点击工作项查看状态、负责人、创建人、项目、时间、描述、附件和评论；附件里的图片与视频可在详情内直接预览，其余类型点击下载；右上角「流转」可直接切换状态，不用回到看板；详情内可直接发布评论，点「编辑」修改标题、描述和负责人；含图片/表格的描述保存前会二次确认。状态流转会调用云效接口；令牌无工作项写权限时，操作会失败，不会仅在本地改变状态。'],
-            ['创建工作项', '点击「新建」填写标题、描述和负责人，创建需求或缺陷；创建完成后可在看板中查看。负责人列表和工作项类型由所选项目加载。'],
+            ['创建工作项', '点击「新建」填写标题、描述和负责人，创建需求或缺陷；描述支持富文本排版（加粗、列表、引用、代码块、链接），也可以选择附件随工作项一起上传。负责人列表和工作项类型由所选项目加载。创建成功后可在看板中查看。'],
             ['派发到工作区', '点击开放状态工作项上的「处理」（看板行内或详情右上角），选择工作区后会启动会话并预填工作提示。插件会尝试将工作项流转到开发阶段；完成并推送后可使用 yunxiao_transition 更新状态。'],
                 ['评论与提交关联', '详情内可直接发布 Markdown 评论；AI 侧使用 yunxiao_comment 将改动说明写入工作项评论，推送后可附带提交 SHA、标题和 Codeup 提交页 URL 关联提交。'],
                 ['流水线', '当云效账号或令牌具备流水线权限时，顶部会显示「看板 / 流水线」Tab 切换。可在流水线页查看流水线列表、最近运行记录、阶段与任务状态，并使用默认配置或可选 JSON 运行参数触发新的运行；没有流水线读写权限时，触发运行会被云效拒绝并显示原因。'],
@@ -2496,17 +2770,69 @@ window.__ModuleLoader__.load({
             h('div', { style: { color: 'var(--m-ink2)' } }, text))),
           h('div', { style: { fontSize: 11.5, color: 'var(--m-muted)', borderTop: '1px solid var(--m-line-soft)', paddingTop: 12 } }, '具体可用功能取决于当前令牌的云效权限及所选工作区权限。')))
           : null,
-        createOpen ? h('div', { style: { position: 'fixed', inset: 0, zIndex: 66, background: 'var(--m-scrim)', display: 'grid', placeItems: 'center', padding: 24 }, onClick: () => setCreateOpen(false) },
-          h('div', { role: 'dialog', 'aria-modal': true, 'aria-labelledby': 'create-workitem-title', onClick: (event) => event.stopPropagation(), style: { width: 480, maxWidth: '94vw', background: 'var(--m-bg)', borderRadius: 14, padding: 20, boxShadow: '0 18px 50px rgba(50,40,25,.24)' } },
+        createOpen ? h('div', {
+          style: { position: 'fixed', inset: 0, zIndex: 66, background: 'var(--m-scrim)', display: 'grid', placeItems: 'center', padding: 24 },
+          onClick: () => { if (!creating) setCreateOpen(false) },
+          onKeyDown: (event) => { if (event.key === 'Escape' && !creating) setCreateOpen(false) },
+        },
+          h('div', {
+            role: 'dialog', 'aria-modal': true, 'aria-labelledby': 'create-workitem-title',
+            onClick: (event) => event.stopPropagation(),
+            style: {
+              width: 560, maxWidth: '94vw', maxHeight: '90vh', overflowY: 'auto', boxSizing: 'border-box',
+              background: 'var(--m-bg)', borderRadius: 14, padding: 20, boxShadow: '0 18px 50px rgba(50,40,25,.24)',
+            },
+          },
             h('h2', { id: 'create-workitem-title', style: { margin: '0 0 14px', fontSize: 16 } }, category === 'Bug' ? '新建缺陷' : '新建需求'),
             h('label', { style: { display: 'block', marginBottom: 12 } }, h('span', { style: { display: 'block', fontSize: 12, marginBottom: 4 } }, '工作项类型 *'), h('select', { required: true, value: createForm.workitemTypeId || '', disabled: typesLoading || !!typesError, onChange: (event) => setCreateForm((form) => ({ ...form, workitemTypeId: event.target.value })), style: { ...fieldStyle, width: '100%', boxSizing: 'border-box' } }, h('option', { value: '' }, typesLoading ? '类型加载中…' : typesError ? '类型加载失败' : '请选择类型'), workitemTypes.map((type) => h('option', { key: type.id, value: type.id }, type.name))), typesError ? h('span', { role: 'alert', style: { display: 'block', color: 'var(--m-err)', fontSize: 12, marginTop: 4 } }, typesError) : null),
             h('label', { style: { display: 'block', marginBottom: 12 } }, h('span', { style: { display: 'block', fontSize: 12, marginBottom: 4 } }, '负责人 *'), h('select', { required: true, value: createForm.assignedTo, onChange: (event) => setCreateForm((form) => ({ ...form, assignedTo: event.target.value })), style: { ...fieldStyle, width: '100%', boxSizing: 'border-box' } }, h('option', { value: '' }, members.length ? '请选择项目成员' : '暂无可选成员'), members.map((member) => h('option', { key: member.id, value: member.id }, member.name)))),
             h('label', { style: { display: 'block', marginBottom: 12 } }, h('span', { style: { display: 'block', fontSize: 12, marginBottom: 4 } }, '标题 *'), h('input', { autoFocus: true, value: createForm.subject, onChange: (event) => setCreateForm((form) => ({ ...form, subject: event.target.value })), style: { ...fieldStyle, width: '100%', boxSizing: 'border-box' } })),
-            h('label', { style: { display: 'block', marginBottom: 12 } }, h('span', { style: { display: 'block', fontSize: 12, marginBottom: 4 } }, '描述'), h('textarea', { rows: 5, value: createForm.description, onChange: (event) => setCreateForm((form) => ({ ...form, description: event.target.value })), style: { ...fieldStyle, width: '100%', boxSizing: 'border-box', resize: 'vertical' } })),
+            h('div', { style: { marginBottom: 12 } },
+              h('div', { style: { fontSize: 12, color: 'var(--m-muted)', marginBottom: 4 } }, '描述'),
+              h(RichTextEditor, {
+                onChange: (html) => setCreateForm((form) => ({ ...form, descriptionHtml: html })),
+                onFiles: addAttachments,
+                placeholder: '填写描述，可使用上方工具栏排版…',
+              }),
+              h('div', { style: { fontSize: 11.5, color: 'var(--m-muted)', marginTop: 4 } }, '支持富文本；粘贴图片会加入下方附件列表。')),
+            h('div', { style: { marginBottom: 12 } },
+              h('div', { style: { fontSize: 12, color: 'var(--m-muted)', marginBottom: 4 } }, createFiles.length ? `附件 ${createFiles.length}/${MAX_ATTACHMENT_COUNT}` : '附件'),
+              createFiles.length ? h('div', { className: 'yx-attach-list' }, createFiles.map((file, index) => h('div', {
+                key: `${file.name}:${file.size}:${file.lastModified}`,
+                className: 'yx-attach-item',
+              },
+                h('span', { className: 'yx-attach-name', title: file.name }, file.name),
+                h('span', { className: 'yx-attach-size' }, formatSize(file.size)),
+                h('button', {
+                  type: 'button', className: 'yx-attach-remove', disabled: creating,
+                  'aria-label': `移除附件 ${file.name}`,
+                  onClick: () => removeAttachment(index),
+                }, '×')))) : null,
+              h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+                h('input', {
+                  ref: attachInputRef, type: 'file', multiple: true, style: { display: 'none' },
+                  onChange: pickAttachments,
+                }),
+                h('button', {
+                  type: 'button', disabled: creating || createFiles.length >= MAX_ATTACHMENT_COUNT,
+                  onClick: () => attachInputRef.current && attachInputRef.current.click(),
+                  style: { ...fieldStyle, cursor: creating || createFiles.length >= MAX_ATTACHMENT_COUNT ? 'default' : 'pointer' },
+                }, '选择文件'),
+                h('span', { style: { fontSize: 11.5, color: 'var(--m-muted)' } }, `最多 ${MAX_ATTACHMENT_COUNT} 个，单个不超过 10 MB`)),
+              attachError ? h('div', { role: 'alert', style: { color: 'var(--m-err)', fontSize: 12, marginTop: 6 } }, attachError) : null),
             createError ? h('div', { role: 'alert', style: { color: 'var(--m-err)', fontSize: 12, marginBottom: 10 } }, createError) : null,
             h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: 8 } },
-              h('button', { type: 'button', onClick: () => setCreateOpen(false), style: fieldStyle }, '取消'),
-              h('button', { type: 'button', onClick: submitCreate, disabled: creating || !createForm.subject.trim() || !createForm.assignedTo || !members.length || !createForm.workitemTypeId || typesLoading || !!typesError, style: { ...fieldStyle, background: 'var(--m-primary)', color: 'var(--m-primary-ink)', opacity: creating || !createForm.subject.trim() || !createForm.assignedTo || !members.length || !createForm.workitemTypeId || typesLoading || !!typesError ? .55 : 1 } }, creating ? '创建中…' : '创建')))) : null,
+              h('button', { type: 'button', onClick: () => setCreateOpen(false), disabled: creating, style: { ...fieldStyle, opacity: creating ? 0.55 : 1 } }, '取消'),
+              h('button', {
+                type: 'button', onClick: submitCreate,
+                disabled: creating || !createForm.subject.trim() || !createForm.assignedTo || !members.length || !createForm.workitemTypeId || typesLoading || !!typesError,
+                style: {
+                  ...fieldStyle, background: 'var(--m-primary)', color: 'var(--m-primary-ink)',
+                  opacity: creating || !createForm.subject.trim() || !createForm.assignedTo || !members.length || !createForm.workitemTypeId || typesLoading || !!typesError ? .55 : 1,
+                },
+              }, creating
+                ? (uploadProgress ? `上传附件 ${Math.min(uploadProgress.done + 1, uploadProgress.total)}/${uploadProgress.total}…` : '创建中…')
+                : createFiles.length ? `创建并上传 ${createFiles.length} 个附件` : '创建')))) : null,
         settings ? h(Settings, {
           initial: settings, orgs, onSave: saveSettings, onClose: () => setSettings(null),
           onAuthChanged: reloadConnectionData,
@@ -2545,7 +2871,7 @@ window.__ModuleLoader__.load({
         }, Board))
       },
       // 纯函数单元测试入口；浏览器加载时由 module loader 忽略
-          __test: { isHtml, hasRichMedia, editPatch, markdownToHtml, commentKind, mergePeople, mergeMemberOptions, assigneeOptionsWithFallback, emptyText, oauthSummary, oauthScopeText, flowStatusLabel, flowTriggerLabel, flowRunActive, parseFlowRunParams },
+          __test: { isHtml, hasRichMedia, editPatch, markdownToHtml, commentKind, mergePeople, mergeMemberOptions, assigneeOptionsWithFallback, emptyText, oauthSummary, oauthScopeText, flowStatusLabel, flowTriggerLabel, flowRunActive, parseFlowRunParams, htmlIsEmpty, mergeAttachmentFiles, attachmentUploadUrl },
     }
   },
 })

@@ -1,6 +1,6 @@
 {
   "name": "dsh-yunxiao-taskboard",
-  "version": "1.10.0",
+  "version": "1.11.0",
   "description": "DeepSeek Harness plugin: Aliyun Yunxiao kanban for requirements and defects, OAuth 2.0 web login with PAT fallback, Flow pipeline viewing and runs, work item editing/comments, one-click session dispatch, and native tools for work items, comments, commits and pipelines.",
   "keywords": [
     "deepseek-harness",

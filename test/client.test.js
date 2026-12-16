@@ -17,7 +17,7 @@ const exported = captured.factory((name) => {
   if (name === 'react') return stubReact
   throw new Error(`unexpected module: ${name}`)
 })
-const { isHtml, hasRichMedia, editPatch, markdownToHtml, commentKind, mergePeople, mergeMemberOptions, assigneeOptionsWithFallback, emptyText, oauthSummary, oauthScopeText, flowStatusLabel, flowTriggerLabel, flowRunActive, parseFlowRunParams } = exported.__test
+const { isHtml, hasRichMedia, editPatch, markdownToHtml, commentKind, mergePeople, mergeMemberOptions, assigneeOptionsWithFallback, emptyText, oauthSummary, oauthScopeText, flowStatusLabel, flowTriggerLabel, flowRunActive, parseFlowRunParams, htmlIsEmpty, mergeAttachmentFiles, attachmentUploadUrl } = exported.__test
 
 test('client edit patch only submits changed fields', () => {
   const detail = { subject: '旧标题', description: '旧描述' }
@@ -42,6 +42,46 @@ test('markdown renderer escapes html and keeps lists, bold and links', () => {
   const html = markdownToHtml('- **加粗** <script>alert(1)</script>\n\n[链接](https://example.com)')
   assert.match(html, /<ul><li><strong>加粗<\/strong> &lt;script&gt;alert\(1\)&lt;\/script&gt;<\/li><\/ul>/)
   assert.match(html, /<p><a href="https:\/\/example\.com">链接<\/a><\/p>/)
+})
+
+test('rich text editor treats blank markup as an empty description', () => {
+  assert.equal(htmlIsEmpty(''), true)
+  assert.equal(htmlIsEmpty('<p><br></p>'), true)
+  assert.equal(htmlIsEmpty('<p>&nbsp;</p>'), true)
+  assert.equal(htmlIsEmpty('<p>需求描述</p>'), false)
+  assert.equal(htmlIsEmpty('<ul><li>条目</li></ul>'), false)
+})
+
+test('attachment picker enforces count, size and duplicate limits', () => {
+  const first = { name: '截图.png', size: 1024 }
+  const second = { name: '说明.pdf', size: 2048 }
+  const third = { name: '录屏.mp4', size: 1536 }
+  const oversized = { name: '大文件.zip', size: 2049 }
+
+  const accepted = mergeAttachmentFiles([first], [second], { maxCount: 2, maxBytes: 2048 })
+  assert.deepEqual(accepted.files, [first, second])
+  assert.equal(accepted.error, '')
+
+  const rejected = mergeAttachmentFiles([first], [first, second, oversized, third], { maxCount: 2, maxBytes: 2048 })
+  assert.deepEqual(rejected.files, [first, second])
+  assert.match(rejected.error, /已在列表中/)
+  assert.match(rejected.error, /超过 0 MB|超过/)
+  assert.match(rejected.error, /最多上传 2 个附件/)
+})
+
+test('attachment upload url keeps the filename and org', () => {
+  const url = attachmentUploadUrl('wid/1', '截图 1.png', 'org-1')
+  assert.equal(url, '/api/yunxiao-taskboard/attachment?id=wid%2F1&name=%E6%88%AA%E5%9B%BE+1.png&orgId=org-1')
+  assert.equal(attachmentUploadUrl('wid', 'a.txt', ''), '/api/yunxiao-taskboard/attachment?id=wid&name=a.txt')
+})
+
+test('create dialog wires the rich text editor and attachment upload', async () => {
+  const source = await readFile(new URL('../client.js', import.meta.url), 'utf8')
+  assert.match(source, /function RichTextEditor\(/)
+  assert.match(source, /contentEditable: true/)
+  assert.match(source, /formatType: 'RICHTEXT'/)
+  assert.match(source, /uploadAttachmentFile\(result\.id, file, orgId\)/)
+  assert.match(source, /'x-dsh-taskboard-action': 'attachment'/)
 })
 
 test('client builds the assignee filter from user ids', () => {

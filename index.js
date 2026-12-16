@@ -1,11 +1,12 @@
 import { createRequire } from 'node:module'
 import { Readable } from 'node:stream'
 import { realpathSync, readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs'
+import { readFile, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join, dirname } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { spawn } from 'node:child_process'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { createClient, flowCapabilityFromError, listOrganizations } from './server/yunxiao.js'
+import { ATTACHMENT_LIMITS, createClient, flowCapabilityFromError, listOrganizations } from './server/yunxiao.js'
 import { createOAuthManager, DEFAULT_BASE_URL, normalizeBaseUrl } from './server/oauth.js'
 import { PACKAGE, compareVersions, desktopCliCandidates, fetchLatest, isLocalSpec, readDependencySpec, readVersion, resolveProfile } from './server/version.js'
 
@@ -45,9 +46,65 @@ function readJson(req) {
   })
 }
 
+// 附件走原始二进制：不经过 JSON/base64，前端直接把 File 作为请求体发来
+function readRawBody(req, limit) {
+  return new Promise((resolve, reject) => {
+    const chunks = []
+    let size = 0
+    let settled = false
+    const fail = (error) => {
+      if (settled) return
+      settled = true
+      reject(error)
+    }
+    req.on('data', (chunk) => {
+      if (settled) return
+      size += chunk.length
+      if (size > limit) {
+        fail(Object.assign(new Error(`附件不能超过 ${Math.round(limit / 1024 / 1024)} MB`), { status: 413 }))
+        req.resume()
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => {
+      if (settled) return
+      settled = true
+      resolve(Buffer.concat(chunks))
+    })
+    req.on('error', fail)
+  })
+}
+
 function send(res, payload) {
   res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
   res.end(JSON.stringify(payload))
+}
+
+// Agent 工具只能拿到本地路径：拒绝目录、空文件和超限文件，上传前一次性读完
+async function readLocalAttachments(paths) {
+  if (paths === undefined || paths === null) return undefined
+  if (!Array.isArray(paths)) throw new Error('附件参数必须是本地文件路径数组')
+  if (!paths.length) return undefined
+  if (paths.length > ATTACHMENT_LIMITS.count) throw new Error(`一次最多上传 ${ATTACHMENT_LIMITS.count} 个附件`)
+  const files = []
+  for (const value of paths) {
+    const file = typeof value === 'string' ? value.trim() : ''
+    if (!file) throw new Error('附件路径不能为空')
+    const target = isAbsolute(file) ? file : resolve(process.cwd(), file)
+    let info
+    try {
+      info = await stat(target)
+    } catch {
+      throw new Error(`找不到附件 ${file}`)
+    }
+    if (!info.isFile()) throw new Error(`附件不是普通文件：${file}`)
+    if (info.size > ATTACHMENT_LIMITS.bytes) {
+      throw new Error(`附件 ${basename(target)} 超过 ${ATTACHMENT_LIMITS.bytes / 1024 / 1024} MB`)
+    }
+    files.push({ name: basename(target), data: await readFile(target) })
+  }
+  return files
 }
 
 // 插件行没有通用配置表单，这里自带可编辑设置：保存值 > 插件配置 > 环境变量
@@ -280,6 +337,7 @@ export function apply(ctx, config) {
     projectMembers: ({ spaceId, orgId } = {}) => client(orgId).projectMembers(spaceId),
     workitemTypes: ({ spaceId, category, orgId } = {}) => client(orgId).workitemTypes(spaceId, category),
     createWorkitem: (input) => client(input?.orgId).createWorkitem(input),
+    uploadAttachment: (input) => client(input?.orgId).uploadAttachment(input),
     file: (input) => client(input?.orgId).file(input),
   }
 
@@ -287,9 +345,9 @@ export function apply(ctx, config) {
     kind: 'prefix',
     path: '/api/yunxiao-taskboard',
     async handler(req, res) {
+      const url = new URL(req.url || '/', 'http://localhost')
       // 附件下载走 GET：服务端换出 OSS 直链后加上 attachment 头再流式转发
       if (req.method === 'GET') {
-        const url = new URL(req.url || '/', 'http://localhost')
         if (!url.pathname.endsWith('/file')) {
           send(res, { ok: false, error: '只支持 POST' })
           return
@@ -317,6 +375,32 @@ export function apply(ctx, config) {
       }
       if (req.method !== 'POST') {
         send(res, { ok: false, error: '只支持 POST' })
+        return
+      }
+      // 附件上传：请求体是文件本身，文件名/工作项 id 走查询参数，自定义头挡住跨站简单请求
+      if (url.pathname.endsWith('/attachment')) {
+        if (req.headers['x-dsh-taskboard-action'] !== 'attachment') {
+          send(res, { ok: false, error: '缺少附件上传请求标记' })
+          return
+        }
+        try {
+          const data = await readRawBody(req, ATTACHMENT_LIMITS.bytes)
+          const value = await methods.uploadAttachment({
+            id: url.searchParams.get('id'),
+            name: url.searchParams.get('name'),
+            contentType: req.headers['content-type'],
+            data,
+            orgId: url.searchParams.get('orgId') || undefined,
+          })
+          send(res, { ok: true, value })
+        } catch (error) {
+          send(res, {
+            ok: false,
+            error: error?.message || '附件上传失败',
+            status: error?.status ?? null,
+            errorCode: error?.errorCode ?? null,
+          })
+        }
         return
       }
       try {
@@ -393,7 +477,7 @@ export function apply(ctx, config) {
 
   ctx.tools.register(defineTool({
     name: 'yunxiao_create_workitem',
-    description: 'Create a Yunxiao requirement or defect. assignedTo is mandatory: call yunxiao_project_members first, ask the user which member to assign, then pass that member userId. Never invent a default assignee. workitemTypeId is mandatory: query yunxiao_workitem_types first and pass the type identifier explicitly selected by the user. No attachments are supported yet.',
+    description: 'Create a Yunxiao requirement or defect. assignedTo is mandatory: call yunxiao_project_members first, ask the user which member to assign, then pass that member userId. Never invent a default assignee. workitemTypeId is mandatory: query yunxiao_workitem_types first and pass the type identifier explicitly selected by the user. `description` accepts rich-text HTML (formatType defaults to RICHTEXT). `attachments` takes absolute local file paths (max 5 files, 10 MB each): each one is uploaded to the new work item. If the work item is created but an attachment fails, the result says created plus per-file errors; never retry the whole call, which would create a duplicate.',
     parameters: {
       spaceId: { type: 'string', required: true },
       category: { type: 'string', required: true, enum: ['Req', 'Bug'] },
@@ -401,10 +485,19 @@ export function apply(ctx, config) {
       description: { type: 'string' },
       assignedTo: { type: 'string', required: true, description: 'userId of the explicitly selected project member' },
       workitemTypeId: { type: 'string', required: true, description: 'Identifier of the type explicitly selected by the user from yunxiao_workitem_types' },
+      attachments: {
+        type: 'array',
+        description: 'Absolute local paths of files to upload as work item attachments (max 5, 10 MB each)',
+        items: { type: 'string' },
+      },
       orgId: { type: 'string' },
     },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
-    execute: (args) => methods.createWorkitem(args),
+    async execute(args) {
+      const attachments = await readLocalAttachments(args.attachments)
+      const { attachments: _paths, ...input } = args
+      return methods.createWorkitem(attachments ? { ...input, attachments } : input)
+    },
   }))
 
   ctx.tools.register(defineTool({

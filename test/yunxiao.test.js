@@ -105,6 +105,122 @@ test('creation validates category, assignee and title before writing', async () 
   assert.equal(calls.length, 0)
 })
 
+test('creation carries a rich text description with an explicit format type', async () => {
+  const { fetch, calls } = fakeFetch([{ match: '/workitems', json: { id: 'created' } }])
+  const client = createClient({ token: 'cfg', organizationId: 'org' }, { fetch })
+  await client.createWorkitem({
+    spaceId: 'space', category: 'Req', subject: 'x', assignedTo: 'user-1', workitemTypeId: 'type',
+    description: '<p>富文本<strong>描述</strong></p>', formatType: 'RICHTEXT',
+  })
+  assert.deepEqual(calls[0].body, {
+    spaceId: 'space', category: 'Req', workitemType: 'type', subject: 'x', assignedTo: 'user-1',
+    description: '<p>富文本<strong>描述</strong></p>', formatType: 'RICHTEXT',
+  })
+  await assert.rejects(
+    client.createWorkitem({
+      spaceId: 'space', category: 'Req', subject: 'x', assignedTo: 'user-1', workitemTypeId: 'type',
+      description: 'x', formatType: 'HTML',
+    }),
+    /RICHTEXT 或 MARKDOWN/,
+  )
+  assert.equal(calls.length, 1)
+})
+
+test('attachment upload posts multipart data to the work item attachments endpoint', async () => {
+  const { fetch, calls } = fakeFetch([{
+    match: '/workitems/wid/attachments', method: 'POST',
+    json: { id: 'f1', name: '截图.png', size: 5, url: 'https://oss.example/f1', embedHtml: '<img src="https://oss.example/f1">' },
+  }])
+  const client = createClient({ token: 'cfg', organizationId: 'org', baseUrl: 'https://yun.example' }, { fetch })
+  const result = await client.uploadAttachment({ id: 'wid', name: '截图.png', contentType: 'image/png', data: Buffer.from('hello') })
+  assert.equal(calls[0].url, 'https://yun.example/oapi/v1/projex/organizations/org/workitems/wid/attachments')
+  assert.equal(calls[0].init.headers['x-yunxiao-token'], 'cfg')
+  assert.ok(calls[0].body instanceof FormData)
+  const file = calls[0].body.get('file')
+  assert.equal(file.name, '截图.png')
+  assert.equal(file.type, 'image/png')
+  assert.equal(await file.text(), 'hello')
+  assert.deepEqual(result, {
+    id: 'f1', name: '截图.png', size: 5, url: 'https://oss.example/f1', embedHtml: '<img src="https://oss.example/f1">',
+  })
+})
+
+test('attachment upload rejects empty names, empty files and oversized files before writing', async () => {
+  const client = createClient({ token: 'cfg' }, { fetch: async () => { throw new Error('should not fetch') } })
+  await assert.rejects(client.uploadAttachment({ id: 'wid', name: ' ', data: Buffer.from('x') }), /附件名/)
+  await assert.rejects(client.uploadAttachment({ id: 'wid', name: 'a.txt', data: Buffer.alloc(0) }), /内容为空/)
+  await assert.rejects(
+    client.uploadAttachment({ id: 'wid', name: 'a.txt', data: Buffer.alloc(ATTACHMENT_LIMITS.bytes + 1) }),
+    /超过 10 MB/,
+  )
+})
+
+test('creation uploads attachments after the work item exists', async () => {
+  const { fetch, calls } = fakeFetch([
+    { match: '/workitems/created/attachments', method: 'POST', json: { id: 'f1', name: 'ok.txt', size: 2 } },
+    { match: '/organizations/o/workitems', method: 'POST', json: { id: 'created', serialNumber: 'REQ-9' } },
+  ])
+  const client = createClient({ token: 'cfg', organizationId: 'o' }, { fetch })
+  const result = await client.createWorkitem({
+    spaceId: 'space', category: 'Req', subject: '带附件', assignedTo: 'user-1', workitemTypeId: 'type',
+    attachments: [{ name: 'ok.txt', data: Buffer.from('hi') }],
+  })
+  assert.equal(result.serialNumber, 'REQ-9')
+  assert.deepEqual(result.attachments, [{ name: 'ok.txt', ok: true, id: 'f1', size: 2 }])
+  assert.deepEqual(calls.map((call) => call.init.method), ['POST', 'POST'])
+})
+
+test('a failed attachment is reported without re-creating the work item', async () => {
+  let creates = 0
+  let uploads = 0
+  const fetch = async (url) => {
+    const target = String(url)
+    if (target.endsWith('/organizations/o/workitems')) {
+      creates += 1
+      return new Response(JSON.stringify({ id: 'created' }), { status: 200, headers: { 'x-total': '1' } })
+    }
+    if (target.includes('/workitems/created/attachments')) {
+      uploads += 1
+      if (uploads === 1) return new Response(JSON.stringify({ id: 'f1', name: 'a.txt', size: 1 }), { status: 200 })
+      return new Response(JSON.stringify({ errorMessage: '服务不可用' }), { status: 500 })
+    }
+    throw new Error(`unmocked ${target}`)
+  }
+  const client = createClient({ token: 'cfg', organizationId: 'o' }, { fetch, env: {} })
+  const result = await client.createWorkitem({
+    spaceId: 'space', category: 'Req', subject: '部分失败', assignedTo: 'user-1', workitemTypeId: 'type',
+    attachments: [
+      { name: 'a.txt', data: Buffer.from('a') },
+      { name: 'b.txt', data: Buffer.from('b') },
+    ],
+  })
+  assert.equal(creates, 1)
+  assert.equal(result.attachments[0].ok, true)
+  assert.equal(result.attachments[1].ok, false)
+  assert.match(result.attachments[1].error, /服务不可用/)
+})
+
+test('attachment count is validated before creating a work item', async () => {
+  const { fetch, calls } = fakeFetch([])
+  const client = createClient({ token: 'cfg', organizationId: 'o' }, { fetch })
+  await assert.rejects(
+    client.createWorkitem({
+      spaceId: 'space', category: 'Req', subject: '太多附件', assignedTo: 'user-1', workitemTypeId: 'type',
+      attachments: Array.from({ length: ATTACHMENT_LIMITS.count + 1 }, (_, index) => ({ name: `${index}.txt`, data: Buffer.from('x') })),
+    }),
+    /最多上传 5 个附件/,
+  )
+  assert.equal(calls.length, 0)
+})
+
+test('host exposes a guarded raw attachment upload route', async () => {
+  const source = await readFile(new URL('../index.js', import.meta.url), 'utf8')
+  assert.match(source, /req\.headers\['x-dsh-taskboard-action'\] !== 'attachment'/)
+  assert.match(source, /readRawBody\(req, ATTACHMENT_LIMITS\.bytes\)/)
+  assert.match(source, /uploadAttachment: \(input\) => client\(input\?\.orgId\)\.uploadAttachment\(input\)/)
+  assert.match(source, /attachments: \{[\s\S]*?type: 'array'[\s\S]*?items: \{ type: 'string' \}/)
+})
+
 test('project members are normalized to selectable ids and names', async () => {
   const { fetch } = fakeFetch([{ match: '/members', json: [{ userId: 'u1', userName: 'Alice' }, { userId: 'u2', userName: 'Bob' }] }])
   const client = createClient({ token: 'cfg', organizationId: 'org' }, { fetch })
@@ -114,10 +230,12 @@ test('project members are normalized to selectable ids and names', async () => {
 test('creation and project member endpoints support both editions', () => {
   const center = resolveConnection({ token: 'cfg', organizationId: 'org' }, {})
   assert.equal(center.createWorkitem, 'https://openapi-rdc.aliyuncs.com/oapi/v1/projex/organizations/org/workitems')
+  assert.equal(center.workitemAttachments('wid/1'), 'https://openapi-rdc.aliyuncs.com/oapi/v1/projex/organizations/org/workitems/wid%2F1/attachments')
   assert.equal(center.projectWorkitemTypes('space/1'), 'https://openapi-rdc.aliyuncs.com/oapi/v1/projex/organizations/org/projects/space%2F1/workitemTypes')
   assert.equal(center.projectMembers('space/1'), 'https://openapi-rdc.aliyuncs.com/oapi/v1/projex/organizations/org/projects/space%2F1/members')
   const region = resolveConnection({ token: 'cfg', edition: 'region', baseUrl: 'https://region.example' }, {})
   assert.equal(region.createWorkitem, 'https://region.example/oapi/v1/projex/workitems')
+  assert.equal(region.workitemAttachments('wid'), 'https://region.example/oapi/v1/projex/workitems/wid/attachments')
   assert.equal(region.projectWorkitemTypes('space'), 'https://region.example/oapi/v1/projex/projects/space/workitemTypes')
   assert.equal(region.projectMembers('space'), 'https://region.example/oapi/v1/projex/projects/space/members')
 })
@@ -150,12 +268,13 @@ test('status name match refuses zero or many', () => {
   assert.throws(() => matchStatus([...statuses, { id: '3', name: '开发中' }], '开发中'), /候选/)
 })
 
-import { createClient, flowCapabilityFromError, listOrganizations, mediaKind } from '../server/yunxiao.js'
+import { ATTACHMENT_LIMITS, createClient, flowCapabilityFromError, listOrganizations, mediaKind } from '../server/yunxiao.js'
 
 function fakeFetch(routes) {
   const calls = []
   const fetch = async (url, init = {}) => {
-    calls.push({ url, init, body: init.body ? JSON.parse(init.body) : undefined })
+    // 附件上传用 FormData，其余 RPC 用 JSON 字符串
+    calls.push({ url, init, body: typeof init.body === 'string' ? JSON.parse(init.body) : init.body })
     const hit = routes.find((r) => url.includes(r.match) && (!r.method || (init.method ?? 'GET') === r.method))
     if (!hit) throw new Error(`unmocked ${url}`)
     return new Response(JSON.stringify(hit.json ?? {}), {
