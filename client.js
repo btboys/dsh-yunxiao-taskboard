@@ -42,9 +42,9 @@ window.__ModuleLoader__.load({
     const MAX_ATTACHMENT_COUNT = 5
     const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
 
-    function Icon() {
+    function Icon({ size = 16 } = {}) {
       return h('svg', {
-        viewBox: '0 0 24 24', width: 20, height: 20, fill: 'none', stroke: 'currentColor',
+        viewBox: '0 0 24 24', width: size, height: size, fill: 'none', stroke: 'currentColor',
         strokeWidth: 1.8, strokeLinecap: 'round', 'aria-hidden': true,
       }, h('rect', { x: 3, y: 3, width: 18, height: 18, rx: 2 }), h('path', { d: 'M8 7v10M12 7v6M16 7v8' }))
     }
