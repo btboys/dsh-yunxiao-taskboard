@@ -154,9 +154,12 @@ export function createClient(config, { fetch: fetchImpl = fetch, env, oauth = nu
     const text = await response.text()
     const json = text ? JSON.parse(text) : {}
     if (!response.ok) {
-      const error = new Error(json.errorMessage || json.message || `云效请求失败 ${response.status}`)
+      const code = json.errorCode || json.error || json.code || ''
+      const raw = json.errorMessage || json.message || `云效请求失败 ${response.status}`
+      // 云效的权限拒绝只回一个错误码（如 InvalidPipeline.NotHavePipelinePermission），补一句人话
+      const error = new Error(/permission|forbidden/i.test(code) ? `当前云效账号没有该流水线权限（${code}）` : raw)
       error.status = response.status
-      error.errorCode = json.errorCode || json.error || json.code || ''
+      error.errorCode = code
       throw error
     }
     return { json, total: Number(response.headers.get('x-total') || 0) }

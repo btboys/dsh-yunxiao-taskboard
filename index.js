@@ -183,8 +183,9 @@ export function apply(ctx, config) {
   }
   // 凭据记录 key 的字面值即 credentialKey('dsh-yunxiao-taskboard', 'oauth')；不额外依赖凭据包的运行时导入，
   // 让没有 credentials 服务或较旧 DSH 的组合仍能以 PAT 模式加载。
+  // 传函数而不是快照：冷启动时凭据服务可能晚于本插件就绪，apply 时取到的会是 undefined。
   const oauth = createOAuthManager({
-    credentials: ctx.get('credentials'),
+    credentials: () => ctx.get('credentials'),
     key: 'dsh-yunxiao-taskboard/oauth',
   })
   ctx.effect(() => () => oauth.dispose(), 'yunxiao: oauth session')

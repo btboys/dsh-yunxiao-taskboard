@@ -908,3 +908,35 @@ test('running a pipeline without params posts an empty body', async () => {
   })
   assert.deepEqual(calls[0].body, {})
 })
+
+test('OAuth 403（权限未同步）时回落到 PAT 重试一次', async () => {
+  const headers = []
+  const fetch = async (url, init = {}) => {
+    headers.push(init.headers || {})
+    if (init.headers?.authorization) {
+      return new Response(
+        JSON.stringify({ errorCode: 'InvalidPipeline.NotHavePipelinePermission', errorMessage: 'InvalidPipeline.NotHavePipelinePermission' }),
+        { status: 403 },
+      )
+    }
+    return new Response(JSON.stringify([{ pipelineId: 101, pipelineName: 'p' }]), {
+      status: 200,
+      headers: { 'x-total': '1' },
+    })
+  }
+  const oauth = { getAccessToken: async () => 'oat-1' }
+  const client = createClient({ token: 'pt-1', organizationId: 'o' }, { fetch, env: {}, oauth })
+  const list = await client.pipelines()
+  assert.equal(list.items.length, 1)
+  assert.equal(headers.length, 2)
+  assert.equal(headers[0].authorization, 'Bearer oat-1')
+  assert.equal(headers[1]['x-yunxiao-token'], 'pt-1')
+})
+
+test('权限拒绝只回错误码时补成中文提示', async () => {
+  const { fetch } = fakeFetch([
+    { match: '/pipelines/101/runs', status: 403, json: { errorCode: 'InvalidPipeline.NotHavePipelinePermission' } },
+  ])
+  const client = createClient({ token: 't', organizationId: 'o' }, { fetch, env: {} })
+  await assert.rejects(client.pipelineRuns({ pipelineId: '101' }), /没有该流水线权限/)
+})

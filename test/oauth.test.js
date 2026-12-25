@@ -492,3 +492,25 @@ test('等待授权超时后清理 pending 并记录错误', async () => {
     await mock.close()
   }
 })
+
+test('凭据服务延迟就绪时按调用时解析，不影响后续登录与读取', async () => {
+  const credentials = createCredentialStore(makeGrant('https://openapi-rdc.aliyuncs.com'))
+  let service = null
+  const manager = createManager({ credentials: () => service })
+  try {
+    const before = await manager.status({ baseUrl: 'https://openapi-rdc.aliyuncs.com' })
+    assert.equal(before.credentialsAvailable, false)
+    assert.equal(before.connected, false)
+    await assert.rejects(
+      manager.startLogin({ baseUrl: 'https://openapi-rdc.aliyuncs.com' }),
+      /没有可用的凭据存储/,
+    )
+    service = credentials
+    const after = await manager.status({ baseUrl: 'https://openapi-rdc.aliyuncs.com' })
+    assert.equal(after.credentialsAvailable, true)
+    assert.equal(after.connected, true)
+    assert.equal(await manager.getAccessToken({ baseUrl: 'https://openapi-rdc.aliyuncs.com' }), 'oat-old')
+  } finally {
+    manager.dispose()
+  }
+})

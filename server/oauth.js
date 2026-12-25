@@ -79,6 +79,10 @@ export function createOAuthManager({
 } = {}) {
   if (!key) throw new Error('缺少 OAuth 凭据记录 key')
 
+  // 凭据服务可能在插件 apply 之后才就绪（冷启动加载顺序），所以 credentials 也接受
+  // 返回服务对象的函数，每次调用时再取；服务缺失时按无凭据处理，PAT 模式照常可用。
+  const store = () => (typeof credentials === 'function' ? credentials() : credentials) || null
+
   const metadataCache = new Map()
   let pending = null
   let lastError = ''
@@ -94,8 +98,9 @@ export function createOAuthManager({
   }
 
   async function readGrant() {
-    if (!credentials?.readRecord) return null
-    const record = await credentials.readRecord(key)
+    const service = store()
+    if (!service?.readRecord) return null
+    const record = await service.readRecord(key)
     if (!record) return null
     if (record.kind !== 'grant' || !validGrant(record.payload)) {
       lastError = '云效授权记录格式无效，请重新登录'
@@ -144,7 +149,7 @@ export function createOAuthManager({
         nowMs,
       })
       let written = false
-      await credentials.modifyRecord(key, async (current) => {
+      await store().modifyRecord(key, async (current) => {
         if (current?.kind !== 'grant' || !sameGrant(current.payload, grant)) return undefined
         written = true
         return { kind: 'grant', payload: next }
@@ -160,10 +165,10 @@ export function createOAuthManager({
       return next.accessToken
     } catch (error) {
       lastError = error?.message || '刷新云效授权失败'
-      if (error?.oauthError === 'invalid_grant' && credentials?.deleteRecord) {
+      if (error?.oauthError === 'invalid_grant' && store()?.deleteRecord) {
         try {
           const current = await readGrant()
-          if (current && sameGrant(current, grant)) await credentials.deleteRecord(key)
+          if (current && sameGrant(current, grant)) await store().deleteRecord(key)
         } catch {}
       }
       if (error?.oauthError === 'invalid_grant') error.oauthInvalid = true
@@ -174,7 +179,8 @@ export function createOAuthManager({
   }
 
   async function getAccessToken({ baseUrl, forceRefresh = false, failedToken = '' } = {}) {
-    if (!credentials?.readRecord || !credentials?.modifyRecord) return null
+    const service = store()
+    if (!service?.readRecord || !service?.modifyRecord) return null
     const normalized = normalizeBaseUrl(baseUrl)
     const grant = await readGrant()
     if (!grant || grant.baseUrl !== normalized) return null
@@ -200,7 +206,7 @@ export function createOAuthManager({
 
   async function startLogin({ baseUrl } = {}) {
     if (disposed) throw new Error('插件已卸载，无法发起授权')
-    if (!credentials?.modifyRecord) {
+    if (!store()?.modifyRecord) {
       throw new Error('当前 DSH 环境没有可用的凭据存储，无法完成云效账号登录')
     }
     const normalized = normalizeBaseUrl(baseUrl)
@@ -260,7 +266,7 @@ export function createOAuthManager({
           })
           if (disposed || pending !== session) return
           const grant = grantFromTokens(tokens, { baseUrl: normalized, clientId, nowMs: now() })
-          await credentials.modifyRecord(key, async () => ({ kind: 'grant', payload: grant }))
+          await store().modifyRecord(key, async () => ({ kind: 'grant', payload: grant }))
           if (pending === session) {
             pending = null
             lastError = ''
@@ -288,7 +294,8 @@ export function createOAuthManager({
     pending = null
     lastError = ''
     if (old) old.callback.cancel('已取消云效授权')
-    if (credentials?.deleteRecord) await credentials.deleteRecord(key)
+    const service = store()
+    if (service?.deleteRecord) await service.deleteRecord(key)
   }
 
   async function status({ baseUrl, patToken = '' } = {}) {
@@ -314,7 +321,7 @@ export function createOAuthManager({
       usable,
       matchesBaseUrl,
       activeMethod,
-      credentialsAvailable: Boolean(credentials?.readRecord),
+      credentialsAvailable: Boolean(store()?.readRecord),
       baseUrl: grant?.baseUrl || null,
       expectedBaseUrl: normalized,
       scope: grant?.scope || '',
